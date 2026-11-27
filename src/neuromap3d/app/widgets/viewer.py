@@ -37,6 +37,7 @@ class ViewerWidget(QWidget):
     electrode_moved = Signal(str, object)
     landmark_picked = Signal(str)
     empty_clicked = Signal()
+    camera_changed = Signal()
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
@@ -157,6 +158,11 @@ class ViewerWidget(QWidget):
         self.scene.set_electrode_visible(name, visible)
         self.render()
 
+    def set_selected_electrode(self, name: str | None) -> None:
+        """Highlight the selected electrode on the model."""
+        self.scene.set_selected_electrode(name)
+        self.render()
+
     def set_labels_visible(self, visible: bool) -> None:
         self.scene.set_labels_visible(visible)
         self.render()
@@ -173,10 +179,22 @@ class ViewerWidget(QWidget):
     def reset_camera(self) -> None:
         self.scene.reset_camera()
         self.render()
+        self.camera_changed.emit()
 
     def set_view(self, preset: str) -> None:
         self.scene.set_view(preset)
         self.render()
+        self.camera_changed.emit()
+
+    def zoom(self, factor: float) -> None:
+        """Change the magnification of the model."""
+        self.scene.zoom(factor)
+        self.render()
+        self.camera_changed.emit()
+
+    def zoom_factor(self) -> float:
+        """Current magnification relative to the reset view."""
+        return self.scene.zoom_factor()
 
     # -- interaction -------------------------------------------------------
     def set_edit_electrodes(self, enabled: bool) -> None:
@@ -250,6 +268,7 @@ class ViewerWidget(QWidget):
         if self._drag_state.get("button") == "pan":
             self.scene.pan(x - last_x, y - last_y)
             self.render()
+            self.camera_changed.emit()
         else:
             picked = self._drag_state.get("picked")
             if (
@@ -265,6 +284,7 @@ class ViewerWidget(QWidget):
             elif self._drag_state["moved"]:
                 self.scene.rotate(x - last_x, y - last_y)
                 self.render()
+                self.camera_changed.emit()
 
         self._drag_state["last"] = (x, y)
 
@@ -286,6 +306,7 @@ class ViewerWidget(QWidget):
             return
         self.scene.zoom(1.1 ** steps)
         self.render()
+        self.camera_changed.emit()
 
     def _landmark_at(self, x: int, y: int) -> str | None:
         import vtk

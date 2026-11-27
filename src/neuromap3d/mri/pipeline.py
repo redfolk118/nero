@@ -137,7 +137,13 @@ def run_segmentation(
     config: dict | None = None,
     progress=None,
 ) -> dict:
-    """Segment the anatomical structures of a preprocessed volume."""
+    """Segment the anatomical structures of a preprocessed volume.
+
+    When the automatic brain extraction is selected but the SynthStrip
+    backend is not installed, the function does **not** fall back to another
+    algorithm: it reports the missing backend and the modes that are
+    available, so that the user can choose explicitly.
+    """
     output = Path(output_dir)
     output.mkdir(parents=True, exist_ok=True)
     settings = ProcessingConfig.from_dict(config or {})
@@ -150,6 +156,7 @@ def run_segmentation(
         def __init__(self):
             self.structures = []
             self.warnings = []
+            self.settings = {}
             self.study = type("Study", (), {"study_description": ""})()
             self._volume_payloads = {}
             self._mesh_payloads = {}
@@ -165,7 +172,71 @@ def run_segmentation(
 
     project = _Project()
     manager = SegmentationManager(project, image, settings, cache_dir=output)
-    outcome = manager.run_all(progress=_progress_adapter(progress))
+
+    from ..segmentation.synthstrip import (
+        SynthStripError,
+        SynthStripUnavailableError,
+        detect_synthstrip,
+    )
+
+    try:
+        outcome = manager.run_all(progress=_progress_adapter(progress))
+    except SynthStripUnavailableError as exc:
+        message = str(exc)
+        info = detect_synthstrip()
+        report = _progress_adapter(progress)
+        if report is not None:
+            report(1.0, message)
+        (output / "segmentation.json").write_text(
+            json.dumps(
+                {
+                    "error": message,
+                    "requires_mode_selection": True,
+                    "available_modes": ["legacy"],
+                    "backend": info.to_dict(),
+                    "structures": [],
+                },
+                ensure_ascii=False,
+            ),
+            "utf-8",
+        )
+        return {
+            "error": message,
+            "requires_mode_selection": True,
+            "available_modes": ["legacy"],
+            "backend": info.to_dict(),
+            "confidences": {},
+            "warnings": [message],
+            "structures": [],
+            "masks": {},
+        }
+    except SynthStripError as exc:
+        # The backend is installed, but it failed.  The reason is reported
+        # as it is - a failed run must not look like a successful one.
+        message = str(exc)
+        report = _progress_adapter(progress)
+        if report is not None:
+            report(1.0, message)
+        (output / "segmentation.json").write_text(
+            json.dumps(
+                {
+                    "error": message,
+                    "requires_mode_selection": False,
+                    "backend": detect_synthstrip().to_dict(),
+                    "structures": [],
+                },
+                ensure_ascii=False,
+            ),
+            "utf-8",
+        )
+        return {
+            "error": message,
+            "requires_mode_selection": False,
+            "confidences": {},
+            "warnings": [message],
+            "structures": [],
+            "masks": {},
+        }
 
     confidences = outcome.confidences
     (output / "segmentation.json").write_text(
@@ -174,6 +245,14 @@ def run_segmentation(
                 "confidences": confidences,
                 "warnings": outcome.warnings,
                 "structures": [s.to_dict() for s in project.structures],
+                "algorithm": outcome.algorithm,
+                "backend_version": outcome.backend_version,
+                "parameters": outcome.parameters,
+                "head_neck": outcome.head_neck.to_dict() if outcome.head_neck else None,
+                "brain_neck": outcome.brain_neck.to_dict() if outcome.brain_neck else None,
+                "skull_base": outcome.skull_base.to_dict() if outcome.skull_base else None,
+                "qc": outcome.qc.to_dict() if outcome.qc else None,
+                "segmentation": project.settings.get("segmentation", {}),
             },
             ensure_ascii=False,
         ),
@@ -184,6 +263,14 @@ def run_segmentation(
         "warnings": outcome.warnings,
         "structures": [s.to_dict() for s in project.structures],
         "masks": {key: str(path) for key, path in project._volume_payloads.items()},
+        "segmentation": project.settings.get("segmentation", {}),
+        "algorithm": outcome.algorithm,
+        "backend_version": outcome.backend_version,
+        "parameters": outcome.parameters,
+        "qc": outcome.qc.to_dict() if outcome.qc else None,
+        "head_neck": outcome.head_neck.to_dict() if outcome.head_neck else None,
+        "brain_neck": outcome.brain_neck.to_dict() if outcome.brain_neck else None,
+        "skull_base": outcome.skull_base.to_dict() if outcome.skull_base else None,
     }
 
 
@@ -235,16 +322,20 @@ def run_reconstruction(
         ("brain", "brain"),
         ("brain_left", "structure"),
         ("brain_right", "structure"),
+        ("cerebrum", "structure"),
         ("gray_matter", "structure"),
         ("white_matter", "structure"),
         ("cerebellum", "structure"),
         ("brainstem", "structure"),
+        ("spinal_cord", "structure"),
+        ("csf", "structure"),
         ("dura", "structure"),
         ("arachnoid", "structure"),
         ("pia", "structure"),
     ]
 
     total = len(structures)
+    warnings: list[str] = []
     for index, (key, kind) in enumerate(structures):
         report = _progress_adapter(progress)
         if report is not None:
@@ -272,6 +363,12 @@ def run_reconstruction(
                     smoothing_iterations=settings.smoothing_iterations,
                 )
         except RuntimeError:  # pragma: no cover - depends on the data
+            warnings.append(f"Не удалось построить поверхность {key}")
+            continue
+        if surface.n_vertices == 0:
+            # An empty mask (for example a meningeal layer that could not be
+            # separated) has no surface; it must not stop the reconstruction.
+            warnings.append(f"Структура {key} пуста - поверхность не построена")
             continue
         target = meshes_dir / f"{key}.npz"
         _save_surface(target, surface)
@@ -280,4 +377,4 @@ def run_reconstruction(
     report = _progress_adapter(progress)
     if report is not None:
         report(1.0, "Реконструкция завершена")
-    return {"meshes": written}
+    return {"meshes": written, "warnings": warnings}

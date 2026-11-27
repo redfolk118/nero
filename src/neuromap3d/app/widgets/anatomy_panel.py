@@ -19,7 +19,18 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .qc_panel import QCPanel
+
 __all__ = ["AnatomyPanel"]
+
+
+def _quality_color(confidence: float) -> QColor:
+    """Colour of the quality value: green, amber or red."""
+    if confidence >= 0.7:
+        return QColor(0, 140, 60)
+    if confidence >= 0.4:
+        return QColor(190, 120, 0)
+    return QColor(200, 40, 40)
 
 
 class AnatomyPanel(QWidget):
@@ -46,8 +57,19 @@ class AnatomyPanel(QWidget):
         anatomy_page = QWidget()
         anatomy_layout = QVBoxLayout(anatomy_page)
         self.tree = QTreeWidget()
-        self.tree.setHeaderLabels(["Структура", "Достоверность"])
+        self.tree.setHeaderLabels(["Структура", "Качество"])
         self.tree.setColumnWidth(0, 220)
+        self.tree.headerItem().setToolTip(
+            1,
+            "Оценка качества сегментации структуры (эвристика, не точность измерений).\n"
+            "Она показывает, насколько правдоподобно выделена структура:\n"
+            "доля объёма в поле зрения, отношение объёмов и т. п.\n\n"
+            "Как повысить:\n"
+            "• T1-взвешенная 3D-последовательность с тонкими срезами;\n"
+            "• корректно выбранная серия и правильная ориентация;\n"
+            "• для черепа — данные КТ (в МРТ кость не видна);\n"
+            "• для мозга — FreeSurfer/SynthStrip вместо порогового метода.",
+        )
         self.tree.currentItemChanged.connect(self._on_tree_selection)
         self.tree.itemChanged.connect(self._on_item_changed)
         anatomy_layout.addWidget(self.tree)
@@ -91,6 +113,10 @@ class AnatomyPanel(QWidget):
         electrode_layout.addLayout(buttons)
         self.tabs.addTab(electrode_page, "Электроды")
 
+        # -- control of the segmentation ----------------------------------
+        self.qc_panel = QCPanel()
+        self.tabs.addTab(self.qc_panel, "Контроль качества")
+
         self._visible_column = None
         self._updating = False
         self._items: dict[str, QTreeWidgetItem] = {}
@@ -107,20 +133,41 @@ class AnatomyPanel(QWidget):
                 if structure.confidence is not None
                 else "—"
             )
+            status = getattr(structure, "status", "actual")
+            status_note = {
+                "actual": "Сегментация по данным МРТ",
+                "estimated": "Расчётная анатомическая оценка — требует проверки",
+                "unavailable": "Недоступно по качеству исходных данных",
+            }.get(status, status)
             item = QTreeWidgetItem([structure.label, confidence])
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(0, Qt.Checked if structure.visible else Qt.Unchecked)
             item.setData(0, Qt.UserRole, structure.key)
             color = QColor(*[int(255 * c) for c in structure.color])
             item.setForeground(0, color)
+            if structure.confidence is not None:
+                item.setForeground(1, _quality_color(structure.confidence))
+            if status != "actual":
+                item.setForeground(1, QColor(190, 120, 0))
+            quality_note = (
+                "Оценка качества сегментации (эвристика):\n"
+                "доля объёма структуры в поле зрения, отношение объёмов и т. п.\n"
+                "Это не точность измерений, а признак того, что сегментация "
+                "выглядит правдоподобно."
+            )
             item.setToolTip(
                 0,
                 f"{structure.label}\nКлюч: {structure.key}\n"
-                f"Достоверность: {confidence}\n{structure.notes}",
+                f"Качество: {confidence}\nСтатус: {status_note}\n{structure.notes}",
             )
+            item.setToolTip(1, f"{structure.label}\n{status_note}\n{quality_note}")
             self.tree.addTopLevelItem(item)
             self._items[structure.key] = item
         self._updating = False
+
+    def set_qc_report(self, report: dict | None) -> None:
+        """Show the control report of the segmentation."""
+        self.qc_panel.set_report(report)
 
     def _on_tree_selection(self, current, _previous) -> None:
         if current is None:
@@ -131,6 +178,7 @@ class AnatomyPanel(QWidget):
         self.opacity_spin.blockSignals(True)
         self.opacity_spin.setValue(structure.opacity)
         self.opacity_spin.blockSignals(False)
+        self._show_color_on_button(structure.color)
 
     def _current_structure(self):
         item = self.tree.currentItem()
@@ -165,6 +213,30 @@ class AnatomyPanel(QWidget):
             self.structure_color_changed.emit(
                 structure.key, (chosen.redF(), chosen.greenF(), chosen.blueF())
             )
+
+    def _show_color_on_button(self, color) -> None:
+        """Show the current colour of the structure on the colour button."""
+        try:
+            channels = [int(255 * float(c)) for c in color]
+        except (TypeError, ValueError):
+            return
+        if len(channels) != 3:
+            return
+        qcolor = QColor(*channels)
+        self.color_button.setStyleSheet(
+            f"QPushButton {{ background-color: {qcolor.name()}; color: "
+            f"{'black' if qcolor.lightness() > 127 else 'white'}; }}"
+        )
+
+    def refresh_structure_color(self, key: str, color) -> None:
+        """Reflect the new colour of a structure in the tree and the button."""
+        item = self._items.get(key)
+        if item is not None:
+            channels = [int(255 * float(c)) for c in color]
+            item.setForeground(0, QColor(*channels))
+        structure = getattr(self, "_structure_lookup", {}).get(key)
+        if structure is not None and structure.key == key:
+            self._show_color_on_button(color)
 
     def set_structure_lookup(self, lookup: dict) -> None:
         """Provide access to the project structures by key."""

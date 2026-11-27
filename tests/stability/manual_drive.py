@@ -39,9 +39,9 @@ def main() -> int:
 
     stages = [
         ("import", run_import, (str(phantom), str(cache), None), window._on_import_done),
-        ("preprocess", run_preprocessing, (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "bias_field_iterations": 2}), window._on_preprocess_done),
-        ("segment", run_segmentation, (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False}), window._on_segmentation_done),
-        ("reconstruct", run_reconstruction, (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False}), window._on_reconstruction_done),
+        ("preprocess", run_preprocessing, (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"}), window._on_preprocess_done),
+        ("segment", run_segmentation, (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}), window._on_segmentation_done),
+        ("reconstruct", run_reconstruction, (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}), window._on_reconstruction_done),
     ]
 
     failures = 0

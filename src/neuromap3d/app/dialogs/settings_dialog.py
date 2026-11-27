@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from PySide6.QtWidgets import (
+    QLabel,
     QCheckBox,
     QComboBox,
     QDialog,
@@ -79,9 +80,78 @@ class SettingsDialog(QDialog):
         self.close_radius.setValue(config.close_radius_mm)
         seg_form.addRow("Радиус морфологии (мм):", self.close_radius)
 
+        self.brain_extraction = QComboBox()
+        self.brain_extraction.addItem(
+            "Automatic — SynthStrip (FreeSurfer)", "automatic"
+        )
+        self.brain_extraction.addItem(
+            "Legacy — классический алгоритм NeuroMap 3D", "legacy"
+        )
+        self.brain_extraction.setCurrentIndex(
+            0 if config.brain_extraction_mode == "automatic" else 1
+        )
+        seg_form.addRow("Выделение мозга:", self.brain_extraction)
+
+        self.synthstrip_threads = QSpinBox()
+        self.synthstrip_threads.setRange(0, 64)
+        self.synthstrip_threads.setSingleStep(1)
+        self.synthstrip_threads.setValue(config.synthstrip_threads)
+        self.synthstrip_threads.setSpecialValueText("авто")
+        self.synthstrip_threads.setToolTip(
+            "Число потоков вывода SynthStrip. 0 — все доступные ядра. "
+            "Число потоков влияет на скорость вывода, но не на расход памяти."
+        )
+        seg_form.addRow("Потоки SynthStrip:", self.synthstrip_threads)
+
+        self.synthstrip_memory = QSpinBox()
+        self.synthstrip_memory.setRange(0, 65536)
+        self.synthstrip_memory.setSingleStep(256)
+        self.synthstrip_memory.setValue(config.synthstrip_memory_budget_mb)
+        self.synthstrip_memory.setSpecialValueText("авто")
+        self.synthstrip_memory.setToolTip(
+            "Предел памяти для вывода SynthStrip, МБ. 0 — по умолчанию "
+            "(60 % физической памяти машины). Если объём не помещается, "
+            "вывод выполняется с более крупным шагом сетки."
+        )
+        seg_form.addRow("Память SynthStrip (МБ):", self.synthstrip_memory)
+
+        self.synthstrip_conform = QDoubleSpinBox()
+        self.synthstrip_conform.setRange(0.0, 5.0)
+        self.synthstrip_conform.setSingleStep(0.5)
+        self.synthstrip_conform.setDecimals(1)
+        self.synthstrip_conform.setValue(config.synthstrip_conform_mm)
+        self.synthstrip_conform.setSpecialValueText("авто")
+        self.synthstrip_conform.setToolTip(
+            "Шаг сетки, к которому приводится объём перед выводом SynthStrip, мм. "
+            "0 — программа выбирает самый крупный шаг, помещающийся в память. "
+            "Крупный шаг снижает расход памяти, но уменьшает точность границы мозга."
+        )
+        seg_form.addRow("Разрешение SynthStrip (мм):", self.synthstrip_conform)
+
+        # The old flag is kept for compatibility with older configuration
+        # files, but the mode above is the only one that is evaluated.
         self.freesurfer_check = QCheckBox("Использовать FreeSurfer (если установлен)")
         self.freesurfer_check.setChecked(config.use_freesurfer)
-        seg_form.addRow(self.freesurfer_check)
+        self.freesurfer_check.setVisible(False)
+
+        self.backend_status = QLabel()
+        self.backend_status.setWordWrap(True)
+        self._update_backend_status()
+        seg_form.addRow(self.backend_status)
+
+        self.neck_threshold = QDoubleSpinBox()
+        self.neck_threshold.setRange(0.0, 1.0)
+        self.neck_threshold.setSingleStep(0.05)
+        self.neck_threshold.setValue(config.neck_confidence_threshold)
+        self.neck_threshold.setToolTip(
+            "Достоверность, которая требуется для автоматического отсечения шеи. "
+            "Ниже порога граница показывается пользователю для ручного подтверждения."
+        )
+        seg_form.addRow("Порог достоверности отсечения шеи:", self.neck_threshold)
+
+        self.cut_neck = QCheckBox("Удалять шею из внешней модели головы")
+        self.cut_neck.setChecked(config.cut_neck_from_head)
+        seg_form.addRow(self.cut_neck)
 
         self.decimation = QDoubleSpinBox()
         self.decimation.setRange(0.05, 1.0)
@@ -138,9 +208,32 @@ class SettingsDialog(QDialog):
         config.resample = self.resample_check.isChecked()
         config.close_radius_mm = self.close_radius.value()
         config.use_freesurfer = self.freesurfer_check.isChecked()
+        config.brain_extraction_mode = self.brain_extraction.currentData()
+        config.synthstrip_threads = self.synthstrip_threads.value()
+        config.synthstrip_memory_budget_mb = self.synthstrip_memory.value()
+        config.synthstrip_conform_mm = self.synthstrip_conform.value()
+        config.neck_confidence_threshold = self.neck_threshold.value()
+        config.cut_neck_from_head = self.cut_neck.isChecked()
         config.decimation_target = self.decimation.value()
         config.electrode_system = self.electrode_system.currentText()
         config.placement_method = self.placement_method.currentData()
         config.project_onto_surface = self.project_surface.isChecked()
         config.surface_offset_mm = self.surface_offset.value()
         return config
+
+    def _update_backend_status(self) -> None:
+        """Show whether the SynthStrip backend is available."""
+        from ...segmentation.synthstrip import detect_synthstrip
+
+        info = detect_synthstrip()
+        if info.available:
+            version = info.version or "версия неизвестна"
+            self.backend_status.setText(
+                f"SynthStrip доступен ({version}). "
+                "Режим Automatic выделяет мозг этим backend."
+            )
+        else:
+            self.backend_status.setText(
+                "SynthStrip недоступен — режим Automatic работать не будет. "
+                "Выберите Legacy или установите FreeSurfer."
+            )

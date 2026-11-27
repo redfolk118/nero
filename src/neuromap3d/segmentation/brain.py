@@ -1,22 +1,47 @@
-"""Brain segmentation: tissue, hemispheres, cerebellum, brain stem.
+"""Brain segmentation.
 
-A classical, fully local pipeline is implemented so that NeuroMap 3D works
-out of the box.  When FreeSurfer is available (``mri_synthstrip`` or a
-``recon-all`` subject directory) the manager can delegate the skull
-stripping to it, which improves the quality of the brain surface
-considerably.
+Two modes are available:
+
+``automatic``
+    The brain is extracted with the FreeSurfer backend SynthStrip.  When the
+    backend is not installed the mode raises
+    :class:`~neuromap3d.segmentation.synthstrip.SynthStripUnavailableError`:
+    the application reports the missing backend and lets the user choose the
+    legacy method explicitly.  The absence of the backend is never replaced
+    silently by a different algorithm.
+``legacy``
+    The classical morphological algorithm of NeuroMap 3D: erosion, Otsu
+    threshold, closing, filling of the holes and the largest connected
+    component.
+
+Both modes share the same post-processing: the neck is detected from the
+profile of the cross-sections (with a confidence, not with a fixed
+threshold), the deep structures are located and the result is described by
+its provenance.
 """
 
 from __future__ import annotations
 
-import shutil
-import subprocess
-import tempfile
 from dataclasses import dataclass, field
-from pathlib import Path
 
 import numpy as np
 import SimpleITK as sitk
+
+from .anatomy import (
+    AnatomicalStructure,
+    BrainstemCordTransition,
+    analyze_brainstem_cord_transition,
+    segment_anatomical_structures,
+)
+from .neck import NeckAnalysis, analyze_neck, apply_cut
+from .synthstrip import (
+    BACKEND_VOXSIZE_MM,
+    SynthStripUnavailableError,
+    detect_synthstrip,
+    find_model_weights,
+    run_synthstrip,
+    run_synthstrip_ex,
+)
 
 __all__ = [
     "BrainResult",
@@ -24,9 +49,28 @@ __all__ = [
     "split_hemispheres",
     "segment_cerebellum_brainstem",
     "split_gray_white",
+    "superior_axis",
     "freesurfer_available",
     "run_synthstrip",
+    "MODE_AUTOMATIC",
+    "MODE_LEGACY",
 ]
+
+MODE_AUTOMATIC = "automatic"
+MODE_LEGACY = "legacy"
+
+#: Share of the widest cross-section below which the mask is considered to
+#: have left the cranial cavity.  The value is only used as a feature of the
+#: confidence estimate - it never triggers a cut on its own.
+NECK_AREA_RATIO = 0.3
+
+#: The lower part of the profile has to be longer than this to be the neck
+#: and not the inferior tip of the brain.
+NECK_MIN_HEIGHT_MM = 40.0
+
+#: The lower part of the profile counts as tissue only while it carries at
+#: least this share of the widest cross-section.
+NECK_TAIL_RATIO = 0.05
 
 
 @dataclass
@@ -40,9 +84,24 @@ class BrainResult:
     white_matter: sitk.Image | None = None
     cerebellum: sitk.Image | None = None
     brainstem: sitk.Image | None = None
+    spinal_cord: sitk.Image | None = None
+    cerebrum: sitk.Image | None = None
     confidence: float = 0.0
     method: str = "morphological"
     warnings: list[str] = field(default_factory=list)
+    #: The analysis of the neck that produced the cut (if any).
+    neck_analysis: NeckAnalysis | None = None
+    #: The transition between the brain stem and the spinal cord.
+    transition: BrainstemCordTransition | None = None
+    #: The provenance of every produced structure.
+    structure_status: dict[str, str] = field(default_factory=dict)
+    #: Version of the backend that produced the mask.
+    backend_version: str | None = None
+    #: Parameters of the algorithm, for the report.
+    parameters: dict = field(default_factory=dict)
+
+    def structure(self, key: str) -> AnatomicalStructure | None:
+        return None
 
 
 def _otsu(image: sitk.Image, mask: np.ndarray | None = None) -> float:
@@ -65,33 +124,112 @@ def _binary(image: sitk.Image, mask: sitk.Image, value: int) -> sitk.Image:
     return result
 
 
-def segment_brain(
-    image: sitk.Image,
-    head_mask: sitk.Image | None = None,
-    erode_radius_mm: float = 9.0,
-    close_radius_mm: float = 4.0,
-    method: str = "morphological",
-) -> BrainResult:
-    """Extract the brain from a preprocessed head volume.
+def superior_axis(image: sitk.Image) -> tuple[int, float]:
+    """Index axis of the array that points upwards, and the sign of it.
 
-    The classical approach erodes the head mask (which removes scalp and
-    skull), thresholds the remaining tissue and keeps the largest connected
-    component.
+    The array of SimpleITK is indexed ``[z, y, x]``, therefore the array axis
+    ``a`` belongs to the physical axis ``2 - a`` and the column ``2 - a`` of
+    the direction matrix.  The result does not depend on the orientation of
+    the acquisition: an axial, a sagittal and a coronal study give the same
+    result.
+    """
+    direction = np.asarray(image.GetDirection(), dtype=float).reshape(3, 3)
+    components = direction[2, :]
+    physical = int(np.argmax(np.abs(components)))
+    sign = 1.0 if components[physical] >= 0 else -1.0
+    return 2 - physical, sign
+
+
+def _array_spacing(image: sitk.Image) -> np.ndarray:
+    """Spacing of the axes of the array (``[z, y, x]``)."""
+    return np.asarray(image.GetSpacing(), dtype=float)[::-1]
+
+
+def _erode_mm(mask: sitk.Image, radius_mm: float) -> sitk.Image:
+    """Erosion by a physical radius."""
+    from ..mri.morphology import erode_mm
+
+    return erode_mm(mask, radius_mm)
+
+
+def _close_mm(mask: sitk.Image, radius_mm: float) -> sitk.Image:
+    """Morphological closing by a physical radius."""
+    from ..mri.morphology import close_mm
+
+    return close_mm(mask, radius_mm)
+
+
+def _dilate_mm(mask: sitk.Image, radius_mm: float) -> sitk.Image:
+    """Dilation by a physical radius."""
+    from ..mri.morphology import dilate_mm
+
+    return dilate_mm(mask, radius_mm)
+
+
+# ---------------------------------------------------------------------------
+# The neck
+# ---------------------------------------------------------------------------
+def _remove_neck(
+    candidate: sitk.Image,
+    image: sitk.Image,
+    *,
+    confidence_threshold: float = 0.70,
+) -> tuple[sitk.Image, NeckAnalysis | None, list[str]]:
+    """Remove the neck from a candidate mask of the brain.
+
+    A head study often covers the upper neck as well.  The neck is connected
+    with the brain through the bright epidural fat of the spinal canal, so the
+    simple threshold keeps it, and the brain surface grows a long column below
+    the skull base.
+
+    The neck is recognised by the shape of the profile of the cross-sections:
+    the brain tapers and ends, whereas the neck continues as a narrow column.
+    The cut is only performed when the analysis is confident; otherwise the
+    proposed plane is reported and the user has to confirm it manually.
     """
     warnings: list[str] = []
-    if head_mask is None:
-        from ..mri.preprocessing import compute_head_mask
+    analysis = analyze_neck(
+        candidate, image, confidence_threshold=confidence_threshold
+    )
 
-        head_mask = compute_head_mask(image)
+    if analysis.cut_level is None:
+        return candidate, analysis, warnings
 
-    spacing = image.GetSpacing()
-    radius = max(1, int(round(erode_radius_mm / float(np.mean(spacing)))))
+    if analysis.requires_confirmation:
+        warnings.append(
+            "Шейный отдел предположительно присутствует ("
+            f"{analysis.reason}), но граница определена неуверенно - "
+            "требуется ручное подтверждение"
+        )
+        return candidate, analysis, warnings
 
-    erode = sitk.BinaryErodeImageFilter()
-    erode.SetKernelType(sitk.sitkBall)
-    erode.SetKernelRadius(radius)
-    erode.SetBackgroundValue(0)
-    interior = erode.Execute(head_mask)
+    cut, removed = apply_cut(
+        candidate, image, analysis.direction, analysis.cut_position_mm
+    )
+    analysis.removed_mm3 = removed
+    where = "ниже" if analysis.cut_position_mm is not None else ""
+    warnings.append(
+        "В маску головного мозга попал шейный отдел - часть объёмом "
+        f"{removed / 1000:.0f} см³ удалена срезом на "
+        f"{analysis.cut_position_mm:.0f} мм {where} широкого сечения"
+        if analysis.cut_position_mm is not None
+        else "Из маски головного мозга удалён шейный отдел"
+    )
+    return cut, analysis, warnings
+
+
+# ---------------------------------------------------------------------------
+# The legacy algorithm
+# ---------------------------------------------------------------------------
+def _legacy_candidate(
+    image: sitk.Image,
+    head_mask: sitk.Image,
+    erode_radius_mm: float,
+    close_radius_mm: float,
+) -> tuple[sitk.Image, float, list[str]]:
+    """The classical candidate mask of the brain (before the neck is cut)."""
+    warnings: list[str] = []
+    interior = _erode_mm(head_mask, erode_radius_mm)
 
     if int(sitk.GetArrayViewFromImage(interior).sum()) < 1000:
         warnings.append(
@@ -101,7 +239,7 @@ def segment_brain(
             np.zeros(sitk.GetArrayViewFromImage(image).shape, dtype=np.uint8)
         )
         empty.CopyInformation(image)
-        return BrainResult(brain_mask=empty, confidence=0.0, warnings=warnings)
+        return empty, 0.0, warnings
 
     # The threshold is computed inside the eroded interior only: the
     # background of the image would otherwise shift the threshold towards
@@ -116,15 +254,50 @@ def segment_brain(
         outsideValue=0,
     )
     candidate = sitk.And(candidate, interior)
-
-    close = sitk.BinaryMorphologicalClosingImageFilter()
-    close.SetKernelType(sitk.sitkBall)
-    close.SetKernelRadius(max(1, int(round(close_radius_mm))))
-    candidate = close.Execute(candidate)
+    candidate = _close_mm(candidate, close_radius_mm)
 
     fill = sitk.BinaryFillholeImageFilter()
     fill.SetForegroundValue(1)
     candidate = fill.Execute(candidate)
+    return candidate, threshold, warnings
+
+
+def segment_brain_legacy(
+    image: sitk.Image,
+    head_mask: sitk.Image | None = None,
+    erode_radius_mm: float = 9.0,
+    close_radius_mm: float = 4.0,
+    method: str = "morphological",
+    *,
+    neck_confidence_threshold: float = 0.70,
+) -> BrainResult:
+    """Extract the brain with the classical morphological algorithm."""
+    warnings: list[str] = []
+    if head_mask is None:
+        from ..mri.preprocessing import compute_head_mask
+
+        head_mask = compute_head_mask(image)
+
+    candidate, threshold, candidate_warnings = _legacy_candidate(
+        image, head_mask, erode_radius_mm, close_radius_mm
+    )
+    warnings.extend(candidate_warnings)
+
+    if not sitk.GetArrayViewFromImage(candidate).any():
+        warnings.append("Не удалось выделить головной мозг - проверьте качество исходных данных")
+        empty = sitk.GetImageFromArray(
+            np.zeros(sitk.GetArrayViewFromImage(image).shape, dtype=np.uint8)
+        )
+        empty.CopyInformation(image)
+        return BrainResult(brain_mask=empty, confidence=0.0, method=method, warnings=warnings)
+
+    # A study that covers the neck would otherwise turn the brain surface into
+    # a long column: the neck is connected with the brain through the bright
+    # epidural fat of the spinal canal.
+    candidate, neck_analysis, neck_warnings = _remove_neck(
+        candidate, image, confidence_threshold=neck_confidence_threshold
+    )
+    warnings.extend(neck_warnings)
 
     brain = _largest_component(candidate, minimum_size=2000)
     voxels = int(sitk.GetArrayViewFromImage(brain).sum())
@@ -143,146 +316,376 @@ def segment_brain(
         confidence = 0.25
         warnings.append(f"Сомнительное отношение объёма мозга к голове: {ratio * 100:.1f} %")
 
+    structures = segment_anatomical_structures(image, brain, head_mask)
+    warnings.extend(_structure_warnings(structures))
+
     left, right = split_hemispheres(brain)
-    gray, white = split_gray_white(image, brain, threshold)
-    cerebellum, brainstem = segment_cerebellum_brainstem(brain, image)
 
     return BrainResult(
         brain_mask=brain,
         left_mask=left,
         right_mask=right,
-        gray_matter=gray,
-        white_matter=white,
-        cerebellum=cerebellum,
-        brainstem=brainstem,
+        gray_matter=structures["gray_matter"].mask,
+        white_matter=structures["white_matter"].mask,
+        cerebellum=structures["cerebellum"].mask,
+        brainstem=structures["brainstem"].mask,
+        spinal_cord=structures["spinal_cord"].mask,
+        cerebrum=structures["cerebrum"].mask,
         confidence=confidence,
         method=method,
         warnings=warnings,
+        neck_analysis=neck_analysis,
+        transition=analyze_brainstem_cord_transition(
+            structures["brainstem"].mask or brain,
+            structures["spinal_cord"].mask or _empty_like(brain),
+            image,
+        ),
+        structure_status={key: value.status.value for key, value in structures.items()},
+        parameters={
+            "erode_radius_mm": erode_radius_mm,
+            "close_radius_mm": close_radius_mm,
+            "threshold": float(threshold),
+        },
     )
 
 
-def split_hemispheres(brain: sitk.Image) -> tuple[sitk.Image, sitk.Image]:
+def _empty_like(mask: sitk.Image) -> sitk.Image:
+    empty = sitk.GetImageFromArray(
+        np.zeros(sitk.GetArrayViewFromImage(mask).shape, dtype=np.uint8)
+    )
+    empty.CopyInformation(mask)
+    return empty
+
+
+def _structure_warnings(structures: dict[str, AnatomicalStructure]) -> list[str]:
+    """Collect the warnings of the anatomical structures."""
+    messages: list[str] = []
+    for structure in structures.values():
+        for warning in structure.warnings:
+            messages.append(f"{structure.label}: {warning}")
+    return messages
+
+
+# ---------------------------------------------------------------------------
+# The automatic mode (SynthStrip)
+# ---------------------------------------------------------------------------
+def segment_brain_automatic(
+    image: sitk.Image,
+    output_path=None,
+    *,
+    head_mask: sitk.Image | None = None,
+    neck_confidence_threshold: float = 0.70,
+    timeout_s: float = 3600.0,
+    threads: int = 0,
+    memory_budget_bytes: int | None = None,
+    conform_voxsize_mm: float = 0.0,
+) -> BrainResult:
+    """Extract the brain with the SynthStrip backend.
+
+    Parameters
+    ----------
+    image:
+        The preprocessed volume.
+    output_path:
+        Where the mask of the backend is written.
+    head_mask:
+        The mask of the head.  It is needed to find the spinal cord; the
+        structures are located inside the head.
+    memory_budget_bytes:
+        The memory the inference of the backend may use.  When the tensor of
+        the native resolution does not fit, a coarser conform is used.
+    conform_voxsize_mm:
+        A resolution above zero forces the conform of the backend to that
+        value.
+
+    Raises
+    ------
+    SynthStripUnavailableError
+        When the backend is not installed.  The error is not caught here on
+        purpose: the application has to report it and offer the legacy mode.
+    """
+    from pathlib import Path
+
+    if output_path is None:
+        import tempfile
+
+        output_path = Path(tempfile.mkdtemp(prefix="neuromap3d-")) / "synthstrip.nii.gz"
+
+    info = detect_synthstrip()
+    if not info.available:
+        raise SynthStripUnavailableError("SynthStrip недоступен: " + info.message)
+
+    run = run_synthstrip_ex(
+        image,
+        output_path,
+        timeout_s=timeout_s,
+        model_path=find_model_weights(),
+        threads=threads if threads and threads > 0 else None,
+        memory_budget_bytes=memory_budget_bytes,
+        conform_voxsize_mm=conform_voxsize_mm,
+    )
+    mask_path = run.mask_path
+
+    warnings: list[str] = []
+    if run.reduced_resolution:
+        warnings.append(
+            "Выделение мозга выполнено на объёме с разрешением "
+            f"{run.conform_voxsize_mm:g} мм вместо {BACKEND_VOXSIZE_MM:g} мм: "
+            "это снижает точность границы, но укладывается в память машины"
+        )
+
+    stripped = sitk.ReadImage(str(mask_path))
+
+    # The mask has to live on the grid of the input volume.
+    if stripped.GetSize() != image.GetSize():
+        resampler = sitk.ResampleImageFilter()
+        resampler.SetReferenceImage(image)
+        resampler.SetInterpolator(sitk.sitkNearestNeighbor)
+        resampler.SetDefaultPixelValue(0)
+        stripped = resampler.Execute(stripped)
+
+    array = (sitk.GetArrayFromImage(stripped) > 0).astype(np.uint8)
+    brain = sitk.GetImageFromArray(array)
+    brain.CopyInformation(image)
+
+    # The output of SynthStrip is a single connected surface, but a small
+    # island may survive; only the islands that are too small to be a part of
+    # the brain are removed.
+    brain = _remove_small_islands(brain, minimum_size=200)
+
+    brain, neck_analysis, neck_warnings = _remove_neck(
+        brain, image, confidence_threshold=neck_confidence_threshold
+    )
+    warnings.extend(neck_warnings)
+
+    voxels = int(sitk.GetArrayViewFromImage(brain).sum())
+    if voxels < 2000:
+        warnings.append(
+            "SynthStrip вернул слишком малую маску - проверьте качество исходных данных"
+        )
+
+    structures = segment_anatomical_structures(image, brain, head_mask)
+    warnings.extend(_structure_warnings(structures))
+
+    left, right = split_hemispheres(brain)
+
+    return BrainResult(
+        brain_mask=brain,
+        left_mask=left,
+        right_mask=right,
+        gray_matter=structures["gray_matter"].mask,
+        white_matter=structures["white_matter"].mask,
+        cerebellum=structures["cerebellum"].mask,
+        brainstem=structures["brainstem"].mask,
+        spinal_cord=structures["spinal_cord"].mask,
+        cerebrum=structures["cerebrum"].mask,
+        confidence=0.9 if voxels >= 2000 else 0.3,
+        method="synthstrip",
+        warnings=warnings,
+        neck_analysis=neck_analysis,
+        transition=analyze_brainstem_cord_transition(
+            structures["brainstem"].mask or brain,
+            structures["spinal_cord"].mask or _empty_like(brain),
+            image,
+        ),
+        structure_status={key: value.status.value for key, value in structures.items()},
+        backend_version=info.version,
+        parameters={
+            "backend": "SynthStrip",
+            "version": info.version,
+            **run.to_dict(),
+        },
+    )
+
+
+def _remove_small_islands(mask: sitk.Image, minimum_size: int = 200) -> sitk.Image:
+    """Remove the connected components that are too small to be anatomy.
+
+    In contrast to the "largest component" filter, this keeps every
+    component that could be a real structure and removes only the noise.
+    """
+    from ..mri.morphology import label_components
+
+    labels, count = label_components(mask)
+    if count <= 1:
+        return mask
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    keep = np.isin(labels, np.nonzero(sizes >= minimum_size)[0])
+    result = sitk.GetImageFromArray(keep.astype(np.uint8))
+    result.CopyInformation(mask)
+    return result
+
+
+# ---------------------------------------------------------------------------
+# The public entry point
+# ---------------------------------------------------------------------------
+def segment_brain(
+    image: sitk.Image,
+    head_mask: sitk.Image | None = None,
+    erode_radius_mm: float = 9.0,
+    close_radius_mm: float = 4.0,
+    method: str = "morphological",
+    *,
+    mode: str = MODE_LEGACY,
+    output_path=None,
+    neck_confidence_threshold: float = 0.70,
+    threads: int = 0,
+    memory_budget_bytes: int | None = None,
+    conform_voxsize_mm: float = 0.0,
+) -> BrainResult:
+    """Extract the brain from a preprocessed head volume.
+
+    Parameters
+    ----------
+    image:
+        The preprocessed volume.
+    head_mask:
+        The mask of the head; computed on the fly when omitted.
+    mode:
+        ``"legacy"`` for the classical morphological algorithm (the default
+        keeps the behaviour of the previous versions) or ``"automatic"`` for
+        the SynthStrip backend.
+    memory_budget_bytes:
+        The memory the inference of the backend may use.
+    conform_voxsize_mm:
+        A resolution above zero forces the conform of the backend to that
+        value; 0 lets the backend choose.
+    """
+    if mode == MODE_AUTOMATIC:
+        return segment_brain_automatic(
+            image,
+            output_path=output_path,
+            head_mask=head_mask,
+            neck_confidence_threshold=neck_confidence_threshold,
+            threads=threads,
+            memory_budget_bytes=memory_budget_bytes,
+            conform_voxsize_mm=conform_voxsize_mm,
+        )
+    if mode != MODE_LEGACY:
+        raise ValueError(f"unknown brain extraction mode: {mode}")
+    return segment_brain_legacy(
+        image,
+        head_mask=head_mask,
+        erode_radius_mm=erode_radius_mm,
+        close_radius_mm=close_radius_mm,
+        method=method,
+        neck_confidence_threshold=neck_confidence_threshold,
+    )
+
+
+# ---------------------------------------------------------------------------
+# Hemispheres and tissue
+# ---------------------------------------------------------------------------
+def ras_voxel_coordinates(image: sitk.Image) -> np.ndarray:
+    """Physical RAS coordinates (mm) of every voxel centre.
+
+    Returns an array of shape ``(3,) + array_shape`` where the leading axis
+    holds the RAS coordinates (``+x`` to the patient's right, ``+y`` anterior,
+    ``+z`` superior).  The result is independent of the order in which the
+    slices were acquired: a sagittal volume and an axial volume of the same
+    patient produce the same physical positions.
+    """
+    array_shape = sitk.GetArrayViewFromImage(image).shape  # [z, y, x]
+    spacing = image.GetSpacing()  # (x, y, z)
+    direction = np.asarray(image.GetDirection(), dtype=float).reshape(3, 3)
+    origin = np.asarray(image.GetOrigin(), dtype=float)
+
+    grid = np.ogrid[tuple(slice(0, s) for s in array_shape)]
+    index = np.zeros((3,) + array_shape, dtype=float)
+    # SimpleITK stores the array as [z, y, x]; the grid axes are reversed.
+    index[0] = grid[2] * spacing[0]  # x
+    index[1] = grid[1] * spacing[1]  # y
+    index[2] = grid[0] * spacing[2]  # z
+
+    # direction[:, j] is the RAS direction of the grid axis j (x=0, y=1, z=2).
+    return origin.reshape(3, 1, 1, 1) + np.tensordot(direction, index, axes=(1, 0))
+
+
+def split_hemispheres(
+    brain: sitk.Image, midline_gap_mm: float = 4.0
+) -> tuple[sitk.Image, sitk.Image]:
     """Separate the two cerebral hemispheres at the mid-sagittal plane.
 
-    The mid-sagittal plane is derived from the direction matrix of the image
-    (the third column is the through-plane axis, the first column is the
-    left-right axis of the acquisition).
+    The plane is derived from the physical RAS coordinates of the volume, so
+    the split is correct for axial, sagittal and coronal acquisitions alike.
+    In RAS, ``+x`` points to the patient's right, therefore the voxels with
+    ``x < midline`` belong to the left hemisphere.
     """
     array = sitk.GetArrayViewFromImage(brain).astype(np.uint8)
-    direction = np.asarray(brain.GetDirection(), dtype=float).reshape(3, 3)
-    spacing = brain.GetSpacing()
+    inside = array > 0
 
-    # Axis in the voxel grid that corresponds to the left-right direction.
-    left_right = direction[:, 0]
-    grid = np.ogrid[tuple(slice(0, s) for s in array.shape)]
-    coordinates = [np.asarray(g) * sp for g, sp in zip(grid, spacing)]
-    projection = sum(coord * comp for coord, comp in zip(coordinates, left_right))
-    center = 0.5 * (projection.min() + projection.max())
+    empty = sitk.GetImageFromArray(np.zeros(array.shape, dtype=np.uint8))
+    empty.CopyInformation(brain)
+    if not inside.any():
+        return empty, empty
 
-    slab = 2.0  # mm
-    cut = np.abs(projection - center) < slab
+    ras = ras_voxel_coordinates(brain)
+    ras_x = ras[0]
 
-    left_array = array.copy()
-    right_array = array.copy()
-    left_array[cut] = 0
-    right_array[cut] = 0
+    extent = ras_x[inside]
+    midline = 0.5 * (float(extent.min()) + float(extent.max()))
+    half_gap = 0.5 * float(midline_gap_mm)
+
+    # Patient left is at smaller RAS x than the midline.
+    left_array = (inside & (ras_x < midline - half_gap)).astype(np.uint8)
+    right_array = (inside & (ras_x > midline + half_gap)).astype(np.uint8)
 
     left = sitk.GetImageFromArray(left_array)
     left.CopyInformation(brain)
     right = sitk.GetImageFromArray(right_array)
     right.CopyInformation(brain)
-    return _largest_component(left, 500), _largest_component(right, 500)
+
+    left = _keep_largest_or_all(left, int(left_array.sum()))
+    right = _keep_largest_or_all(right, int(right_array.sum()))
+    return left, right
+
+
+def _keep_largest_or_all(mask: sitk.Image, expected_voxels: int) -> sitk.Image:
+    """Keep the largest connected component, unless that would drop the mask.
+
+    A hemisphere that is split into several pieces (for example by a lesion or
+    by noise) must not silently lose most of its volume, so the unfiltered
+    mask is kept when the connectivity filter would discard more than half of
+    it.
+    """
+    if expected_voxels <= 0:
+        return mask
+    largest = _largest_component(mask, 500)
+    kept = int(sitk.GetArrayViewFromImage(largest).sum())
+    if kept < 0.5 * expected_voxels:
+        return mask
+    return largest
 
 
 def split_gray_white(
     image: sitk.Image, brain: sitk.Image, threshold: float | None = None
 ) -> tuple[sitk.Image, sitk.Image]:
-    """Split the brain mask into grey and white matter by intensity."""
-    array = sitk.GetArrayViewFromImage(image)
-    brain_array = sitk.GetArrayViewFromImage(brain).astype(bool)
-    if threshold is None:
-        masked = sitk.Cast(image, sitk.sitkFloat32)
-        threshold = _otsu(masked)
-    tissue = array[brain_array]
-    if tissue.size < 100:
-        empty = sitk.GetImageFromArray(
-            np.zeros(sitk.GetArrayViewFromImage(brain).shape, dtype=np.uint8)
-        )
-        empty.CopyInformation(brain)
-        return empty, empty
+    """Split the brain mask into grey and white matter by intensity.
 
-    # In T1 the white matter is brighter; the split point is placed at the
-    # intensity that best separates the two populations of the brain mask.
-    values = np.sort(tissue)
-    lower = values[int(0.10 * values.size)]
-    upper = values[int(0.90 * values.size)]
-    split = lower + 0.62 * (upper - lower)
+    Kept for backward compatibility; the implementation now uses the multi
+    class Otsu threshold of :func:`neuromap3d.segmentation.anatomy.split_gray_white`.
+    """
+    from .anatomy import split_gray_white as _split
 
-    white_array = brain_array & (array >= split)
-    gray_array = brain_array & (array < split)
-
-    white = sitk.GetImageFromArray(white_array.astype(np.uint8))
-    white.CopyInformation(brain)
-    gray = sitk.GetImageFromArray(gray_array.astype(np.uint8))
-    gray.CopyInformation(brain)
+    gray, white, _confidence = _split(image, brain, threshold)
     return gray, white
 
 
 def segment_cerebellum_brainstem(
     brain: sitk.Image, image: sitk.Image
 ) -> tuple[sitk.Image, sitk.Image]:
-    """Approximate the cerebellum and the brain stem.
+    """Locate the cerebellum and the brain stem inside a brain mask.
 
-    Both structures are located by their position inside the brain mask
-    (posterior-inferior and central-inferior) and by their intensity, which
-    separates them from the surrounding cerebrospinal fluid.
+    The localisation is performed in the scanner RAS frame, therefore it is
+    correct for axial, sagittal and coronal acquisitions alike.
     """
-    brain_array = sitk.GetArrayViewFromImage(brain).astype(bool)
-    if not brain_array.any():
-        empty = sitk.GetImageFromArray(
-            np.zeros(sitk.GetArrayViewFromImage(brain).shape, dtype=np.uint8)
-        )
-        empty.CopyInformation(brain)
-        return empty, empty
+    from .anatomy import segment_anatomical_structures
 
-    direction = np.asarray(brain.GetDirection(), dtype=float).reshape(3, 3)
-    spacing = brain.GetSpacing()
-    shape = brain_array.shape
-    grid = np.ogrid[tuple(slice(0, s) for s in shape)]
-    coords = [np.asarray(g) * sp for g, sp in zip(grid, spacing)]
-
-    anterior = direction[:, 1]
-    superior = direction[:, 2]
-    proj_ant = sum(c * a for c, a in zip(coords, anterior))
-    proj_sup = sum(c * a for c, a in zip(coords, superior))
-
-    ant_center = 0.5 * (proj_ant.min() + proj_ant.max())
-    sup_center = 0.5 * (proj_sup.min() + proj_sup.max())
-    ant_range = 0.5 * (proj_ant.max() - proj_ant.min())
-    sup_range = 0.5 * (proj_sup.max() - proj_sup.min())
-
-    posterior_low = (proj_ant < ant_center - 0.25 * ant_range) & (
-        proj_sup < sup_center - 0.35 * sup_range
-    )
-    central_low = (
-        np.abs(proj_ant - ant_center) < 0.30 * ant_range
-    ) & (proj_sup < sup_center - 0.35 * sup_range)
-
-    intensity = sitk.GetArrayViewFromImage(image)
-    tissue = intensity[brain_array]
-    if tissue.size:
-        csr_cut = float(np.percentile(tissue, 25))
-    else:
-        csr_cut = 0.0
-
-    cerebellum_array = brain_array & posterior_low & (intensity > csr_cut)
-    brainstem_array = brain_array & central_low & (intensity > csr_cut)
-
-    cerebellum = sitk.GetImageFromArray(cerebellum_array.astype(np.uint8))
-    cerebellum.CopyInformation(brain)
-    brainstem = sitk.GetImageFromArray(brainstem_array.astype(np.uint8))
-    brainstem.CopyInformation(brain)
-    return _largest_component(cerebellum, 200), _largest_component(brainstem, 200)
+    structures = segment_anatomical_structures(image, brain)
+    cerebellum = structures["cerebellum"].mask or _empty_like(brain)
+    brainstem = structures["brainstem"].mask or _empty_like(brain)
+    return cerebellum, brainstem
 
 
 # ---------------------------------------------------------------------------
@@ -290,37 +693,4 @@ def segment_cerebellum_brainstem(
 # ---------------------------------------------------------------------------
 def freesurfer_available() -> bool:
     """True when a FreeSurfer tool for skull stripping is installed."""
-    return shutil.which("mri_synthstrip") is not None
-
-
-def run_synthstrip(image: sitk.Image, output_path: str | Path) -> Path:
-    """Run FreeSurfer ``mri_synthstrip`` on a volume.
-
-    Raises
-    ------
-    FileNotFoundError
-        When FreeSurfer is not installed.
-    """
-    if not freesurfer_available():
-        raise FileNotFoundError(
-            "FreeSurfer не найден. Установите FreeSurfer и убедитесь, что mri_synthstrip "
-            "доступен в PATH, либо используйте классический морфологический метод."
-        )
-    output_path = Path(output_path)
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    with tempfile.TemporaryDirectory() as tmp:
-        source = Path(tmp) / "input.nii.gz"
-        sitk.WriteImage(image, str(source))
-        subprocess.run(
-            [
-                "mri_synthstrip",
-                "-i",
-                str(source),
-                "-o",
-                str(output_path),
-                "--no-csf",
-            ],
-            check=True,
-            capture_output=True,
-        )
-    return output_path
+    return detect_synthstrip().available

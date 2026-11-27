@@ -167,7 +167,13 @@ def _orientation_and_origin(ds) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 
 
 def _slice_sort_key(entry) -> tuple:
-    direction, ipp, normal = entry
+    """Sort key of a slice entry.
+
+    ``entry`` is the 5-tuple ``(direction, ipp, normal, path, dataset)`` built
+    in :func:`load_dicom_series`; only the geometry part takes part in the
+    ordering.
+    """
+    ipp, normal = entry[1], entry[2]
     return float(np.dot(ipp, normal))
 
 
@@ -285,10 +291,18 @@ def load_dicom_series(
 
 
 def _orientation_label(direction_ras: np.ndarray) -> str:
-    """Human readable orientation label (RAS) of the volume."""
+    """Human readable orientation label of the volume.
+
+    One letter per voxel axis (x, y, z of the image grid) telling where that
+    axis points in the patient frame: ``R``/``L``, ``A``/``P``, ``S``/``I``.
+    A sagittal volume therefore gets a label such as ``PIR`` instead of the
+    ``LPS`` of an axial one.
+    """
+    pairs = {0: ("R", "L"), 1: ("A", "P"), 2: ("S", "I")}
     labels = []
-    for axis, (positive, negative) in enumerate((("R", "L"), ("A", "P"), ("S", "I"))):
+    for axis in range(3):
         column = direction_ras[:, axis]
         dominant = int(np.argmax(np.abs(column)))
+        positive, negative = pairs[dominant]
         labels.append(positive if column[dominant] >= 0 else negative)
     return "".join(labels)

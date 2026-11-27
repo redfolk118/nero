@@ -9,6 +9,7 @@ import SimpleITK as sitk
 from ..core.project import Project
 from .electrode_export import export_electrodes
 from .mesh_export import export_surface
+from .segmentation_report import export_segmentation_report
 
 __all__ = ["export_project"]
 
@@ -21,6 +22,7 @@ def export_project(
     mesh_format: str = "stl",
     electrode_formats: tuple[str, ...] = ("csv", "json", "mne"),
     frame: str = "scanner_ras",
+    qc: dict | None = None,
 ) -> dict[str, list[Path]]:
     """Export all artefacts of a project.
 
@@ -44,11 +46,17 @@ def export_project(
     Returns
     -------
     dict
-        Mapping ``"meshes" / "volumes" / "electrodes"`` to the written files.
+        Mapping ``"meshes" / "volumes" / "electrodes" / "reports"`` to the
+        written files.
     """
     directory = Path(directory)
     directory.mkdir(parents=True, exist_ok=True)
-    result: dict[str, list[Path]] = {"meshes": [], "volumes": [], "electrodes": []}
+    result: dict[str, list[Path]] = {
+        "meshes": [],
+        "volumes": [],
+        "electrodes": [],
+        "reports": [],
+    }
 
     mesh_dir = directory / "meshes"
     if meshes:
@@ -72,5 +80,15 @@ def export_project(
 
     result["electrodes"] = export_electrodes(
         project, directory, electrode_formats, project.coordinate_system, frame
+    )
+
+    # The report of the segmentation: the algorithm, the backend version, the
+    # parameters, the volumes, the cut planes, the control of the masks, the
+    # warnings and the manual corrections.
+    result["reports"] = export_segmentation_report(
+        project,
+        directory,
+        masks=volumes,
+        qc=qc if qc is not None else project.settings.get("qc"),
     )
     return result

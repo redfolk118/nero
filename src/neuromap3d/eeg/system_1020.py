@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .electrode_system import ElectrodeSystem, load_template
+from .electrode_system import ElectrodeSystem, ground_position, load_template
 
 __all__ = ["System1020"]
 
@@ -43,13 +43,6 @@ class System1020(ElectrodeSystem):
             if name in template.electrodes:
                 positions[name] = template.electrodes[name].copy()
         # The ground electrode is placed on the forehead, slightly in front
-        # of Fpz, which is the usual practical arrangement.  The offset is
-        # small so that the position stays close to the scalp surface.
-        fpz = template.electrodes["Fpz"]
-        nasion = template.fiducials["nasion"]
-        direction = fpz - nasion
-        norm = float(np.linalg.norm(direction))
-        if norm > 1e-6:
-            direction = direction / norm
-        positions["GND"] = fpz + 0.10 * norm * direction
+        # of Fpz, which is the usual practical arrangement.
+        positions["GND"] = ground_position(template)
         return positions

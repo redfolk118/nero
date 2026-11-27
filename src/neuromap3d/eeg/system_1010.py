@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from .electrode_system import ElectrodeSystem, load_template
+from .electrode_system import ElectrodeSystem, ground_position, load_template
 
 __all__ = ["System1010"]
 
@@ -42,11 +42,5 @@ class System1010(ElectrodeSystem):
         for name in self.references:
             if name in template.electrodes:
                 positions[name] = template.electrodes[name].copy()
-        fpz = template.electrodes["Fpz"]
-        nasion = template.fiducials["nasion"]
-        direction = fpz - nasion
-        norm = float(np.linalg.norm(direction))
-        if norm > 1e-6:
-            direction = direction / norm
-        positions["GND"] = fpz + 0.10 * norm * direction
+        positions["GND"] = ground_position(template)
         return positions

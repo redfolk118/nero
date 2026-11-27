@@ -35,10 +35,10 @@ def main() -> int:
     if not (work / "preprocessed.nii.gz").exists():
         from neuromap3d.mri.pipeline import run_preprocessing
 
-        run_preprocessing(str(phantom), str(work), {"denoise": False, "bias_field_iterations": 2})
+        run_preprocessing(str(phantom), str(work), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"})
     if not (work / "meshes" / "skin.npz").exists():
-        run_segmentation(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False})
-        run_reconstruction(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False})
+        run_segmentation(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False, "brain_extraction_mode": "legacy"})
+        run_reconstruction(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False, "brain_extraction_mode": "legacy"})
 
     from neuromap3d.mri.pipeline import load_surface_npz
 

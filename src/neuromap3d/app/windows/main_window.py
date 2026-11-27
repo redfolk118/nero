@@ -2,11 +2,15 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
+from functools import partial
 from pathlib import Path
 
+import numpy as np
 from PySide6.QtCore import Qt, QThread, Signal
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDockWidget,
     QFileDialog,
@@ -32,7 +36,12 @@ from ...core.project_manager import (
     user_data_dir,
 )
 from ...core.task_runner import ProcessTask
-from ...eeg.electrode_placement import place_electrodes
+from ...eeg.electrode_placement import (
+    LANDMARK_LABELS,
+    compare_methods,
+    missing_landmarks,
+    place_electrodes,
+)
 from ...eeg.electrode_system import get_system
 from ...eeg.electrode_validation import validate_electrodes
 from ...editing.electrode_editor import ElectrodeEditor
@@ -40,7 +49,7 @@ from ...editing.history import History
 from ...editing.landmark_editor import LandmarkEditor
 from ...export.project_export import export_project
 from ...mri.pipeline import load_surface_npz
-from ...visualization.anatomical_layers import LAYER_PRESETS
+from ...visualization.anatomical_layers import LAYER_PRESETS, VIEW_MODES, ViewMode, apply_view_mode
 from ..dialogs.export_dialog import ExportDialog
 from ..dialogs.import_dialog import ImportDialog
 from ..dialogs.landmark_dialog import LandmarkDialog
@@ -52,12 +61,14 @@ from ..widgets.viewer import ViewerWidget
 __all__ = ["MainWindow"]
 
 
-def _apply_view_preset(button) -> None:
+def _apply_view_preset(button, _checked: bool = False) -> None:
     """Show the camera preset stored on the pressed button.
 
     The function is defined at module level on purpose: a lambda that closes
     over the main window would keep the window alive through a reference
-    cycle that the garbage collector cannot break.
+    cycle that the garbage collector cannot break.  The button is bound with
+    ``functools.partial`` because the ``clicked`` signal passes the check
+    state and not the sender.
     """
     preset = button.property("viewPreset")
     window = button.window()
@@ -66,7 +77,11 @@ def _apply_view_preset(button) -> None:
 
 
 def _move_slice(slider, value: int) -> None:
-    """Move the slice of the plane stored on the slider."""
+    """Move the slice of the plane stored on the slider.
+
+    The slider is bound with ``functools.partial``: the ``valueChanged``
+    signal passes the new value only.
+    """
     plane = slider.property("slicePlane")
     window = slider.window()
     if window is not None and plane:
@@ -236,6 +251,13 @@ class MainWindow(QMainWindow):
         self.labels_action.setCheckable(True)
         self._connect(self.labels_action, "toggled", self.viewer.set_labels_visible)
 
+        self.review_action = QAction("Проверка сегментации на МРТ…", self)
+        self.review_action.setToolTip(
+            "Показать маски на исходном МРТ в трёх проекциях и скорректировать "
+            "границу шеи вручную"
+        )
+        self._connect(self.review_action, "triggered", self.review_segmentation)
+
     def _create_toolbar(self) -> None:
         toolbar = QToolBar("Основная панель")
         toolbar.setObjectName("main_toolbar")
@@ -253,6 +275,8 @@ class MainWindow(QMainWindow):
         toolbar.addAction(self.place_action)
         toolbar.addAction(self.edit_electrode_action)
         toolbar.addAction(self.labels_action)
+        toolbar.addSeparator()
+        toolbar.addAction(self.review_action)
         toolbar.addSeparator()
         toolbar.addAction(self.settings_action)
         self.addToolBar(toolbar)
@@ -291,8 +315,23 @@ class MainWindow(QMainWindow):
         ):
             button = QPushButton(label)
             button.setProperty("viewPreset", preset)
-            self._connect(button, "clicked", _apply_view_preset)
+            self._connect(button, "clicked", partial(_apply_view_preset, button))
             view_row.addWidget(button)
+
+        self.reset_view_button = QPushButton("Сбросить вид")
+        self._connect(self.reset_view_button, "clicked", self._on_reset_view)
+        view_row.addWidget(self.reset_view_button)
+
+        view_row.addWidget(QLabel("Масштаб:"))
+        self.zoom_out_button = QPushButton("−")
+        self.zoom_out_button.setToolTip("Отдалить модель")
+        self._connect(self.zoom_out_button, "clicked", self._on_zoom_out)
+        view_row.addWidget(self.zoom_out_button)
+        self.zoom_in_button = QPushButton("+")
+        self.zoom_in_button.setToolTip("Приблизить модель")
+        self._connect(self.zoom_in_button, "clicked", self._on_zoom_in)
+        view_row.addWidget(self.zoom_in_button)
+
         view_row.addStretch(1)
 
         view_row.addWidget(QLabel("Система электродов:"))
@@ -306,19 +345,47 @@ class MainWindow(QMainWindow):
             self.layer_combo.addItem(preset.label, preset.key)
         self._connect(self.layer_combo, "currentIndexChanged", self._apply_layer_preset)
         view_row.addWidget(self.layer_combo)
+
+        self.view_mode_combo = QComboBox()
+        for mode in VIEW_MODES:
+            self.view_mode_combo.addItem(mode.label, mode.value)
+        self.view_mode_combo.setToolTip(
+            "Режим просмотра: отдельные структуры, совместная модель, "
+            "наложение на МРТ или просмотр срезов"
+        )
+        self._connect(self.view_mode_combo, "currentIndexChanged", self._on_view_mode_changed)
+        view_row.addWidget(self.view_mode_combo)
         layout.addLayout(view_row)
 
         slice_row = QHBoxLayout()
         self.slice_sliders: dict[str, QSlider] = {}
-        for plane, label in (("axial", "Аксиальный"), ("coronal", "Корональный"), ("sagittal", "Сагиттальный")):
-            slice_row.addWidget(QLabel(label))
+        self.slice_checks: dict[str, QCheckBox] = {}
+        self.slice_labels: dict[str, QLabel] = {}
+        for plane, label in (
+            ("axial", "Аксиальный"),
+            ("coronal", "Корональный"),
+            ("sagittal", "Сагиттальный"),
+        ):
+            check = QCheckBox(label)
+            check.setToolTip(f"Показать {label.lower()} срез")
+            check.setProperty("slicePlane", plane)
+            self._connect(check, "toggled", self._on_slice_visibility_changed)
+            slice_row.addWidget(check)
+            self.slice_checks[plane] = check
+
             slider = QSlider(Qt.Horizontal)
             slider.setRange(-1000, 1000)
             slider.setValue(0)
             slider.setProperty("slicePlane", plane)
-            self._connect(slider, "valueChanged", _move_slice)
+            self._connect(slider, "valueChanged", partial(_move_slice, slider))
             self.slice_sliders[plane] = slider
             slice_row.addWidget(slider, 1)
+
+            position = QLabel("—")
+            position.setMinimumWidth(62)
+            position.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
+            slice_row.addWidget(position)
+            self.slice_labels[plane] = position
         layout.addLayout(slice_row)
 
         bottom = QDockWidget("Вид и инструменты", self)
@@ -367,6 +434,8 @@ class MainWindow(QMainWindow):
 
         self._connect(self.viewer, "electrode_picked", self._on_electrode_picked)
         self._connect(self.viewer, "electrode_moved", self._on_electrode_moved)
+        self._connect(self.viewer, "empty_clicked", self._on_empty_clicked)
+        self._connect(self.viewer, "camera_changed", self._update_zoom_label)
 
         self.history.on_change = self._update_actions
 
@@ -572,6 +641,7 @@ class MainWindow(QMainWindow):
             slider.blockSignals(True)
             slider.setValue(0)
             slider.blockSignals(False)
+            self._update_slice_label(plane)
 
     def _format_quality(self, quality: dict) -> str:
         lines = []
@@ -591,21 +661,156 @@ class MainWindow(QMainWindow):
             return
         from ...mri.pipeline import run_segmentation
 
+        settings = self.config.processing.to_dict()
+
+        # The backend of the automatic mode is checked before the run: the
+        # absence of SynthStrip is reported and the user can choose the legacy
+        # method explicitly.  The mode is never replaced silently.
+        if settings.get("brain_extraction_mode", "automatic") == "automatic":
+            from ...segmentation.synthstrip import detect_synthstrip
+
+            info = detect_synthstrip()
+            if not info.available:
+                answer = QMessageBox.question(
+                    self,
+                    "SynthStrip недоступен",
+                    "Автоматическое выделение мозга требует backend SynthStrip "
+                    "(FreeSurfer), который не найден в системе.\n\n"
+                    f"{info.message}\n\n"
+                    "Использовать классический метод (Legacy)?",
+                    QMessageBox.Yes | QMessageBox.No,
+                    QMessageBox.No,
+                )
+                if answer != QMessageBox.Yes:
+                    return
+                settings["brain_extraction_mode"] = "legacy"
+                self.project.log(
+                    "segmentation",
+                    "Выбран классический метод выделения мозга (Legacy)",
+                    parameters={"reason": info.message},
+                )
+
         self._run_task(
             "Сегментация",
             run_segmentation,
-            (str(source), str(self._cache_dir()), self.config.processing.to_dict()),
+            (str(source), str(self._cache_dir()), settings),
             self._on_segmentation_done,
         )
 
     def _on_segmentation_done(self, result: dict) -> None:
+        error = result.get("error")
+        if error:
+            # The backend was missing: the user is told and the legacy mode is
+            # offered.  Nothing is segmented silently with another algorithm.
+            QMessageBox.warning(
+                self,
+                "Сегментация не выполнена",
+                f"{error}\n\nВыберите режим Legacy в настройках, чтобы продолжить.",
+            )
+            self.status_label.setText("Сегментация не выполнена: backend недоступен")
+            return
+
         for data in result.get("structures", []):
             structure = Structure.from_dict(data)
             self.project.add_structure(structure)
         self.project.warnings.extend(result.get("warnings", []))
+        metadata = result.get("segmentation") or {}
+        if metadata:
+            self.project.settings["segmentation"] = metadata
+        self.project.settings["qc"] = result.get("qc")
+        self.anatomy_panel.set_qc_report(result.get("qc"))
         self._refresh_anatomy_panel()
         self._load_slice_volume()
         self.status_label.setText("Сегментация завершена")
+
+    def review_segmentation(self) -> None:
+        """Show the masks on the MRI and let the user correct the boundary."""
+        if self.project is None:
+            return
+        source = self._cache_dir() / "preprocessed.nii.gz"
+        if not source.exists():
+            source = self._cache_dir() / "source.nii.gz"
+        if not source.exists():
+            QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
+            return
+
+        import SimpleITK as sitk
+
+        from ...segmentation.neck import analyze_neck, apply_cut
+        from ..dialogs.segmentation_review_dialog import SegmentationReviewDialog
+
+        image = sitk.ReadImage(str(source))
+        masks: dict[str, object] = {}
+        mask_dir = self._cache_dir() / "masks"
+        for key in ("skin", "skull", "brain", "gray_matter", "white_matter",
+                    "cerebellum", "brainstem", "spinal_cord", "csf"):
+            path = mask_dir / f"{key}.nii.gz"
+            if not path.exists():
+                continue
+            try:
+                masks[key] = sitk.ReadImage(str(path))
+            except RuntimeError:  # pragma: no cover - corrupted cache
+                continue
+
+        brain = masks.get("brain")
+        cut_position = None
+        cut_range = None
+        direction = np.array([0.0, 0.0, 1.0])
+        if brain is not None:
+            analysis = analyze_neck(brain, image)
+            if analysis.cut_position_mm is not None:
+                cut_position = analysis.cut_position_mm
+                direction = np.asarray(analysis.direction, dtype=float)
+                cut_range = (
+                    cut_position - 60.0,
+                    cut_position + 60.0,
+                )
+
+        dialog = SegmentationReviewDialog(
+            image,
+            masks,
+            self,
+            cut_position_mm=cut_position,
+            cut_range_mm=cut_range,
+        )
+        dialog.exec()
+        chosen = dialog.accepted_cut_mm
+        if chosen is None or brain is None or cut_position is None:
+            return
+        if abs(chosen - cut_position) < 1e-6:
+            return
+
+        # The manual correction is applied to the brain mask and written into
+        # the history of the project.
+        corrected, removed = apply_cut(brain, image, direction, chosen)
+        target = mask_dir / "brain.nii.gz"
+        sitk.WriteImage(corrected, str(target), True)
+        masks["brain"] = corrected
+
+        self.project.history.append(
+            {
+                "action": "brain_mask_correction",
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+                "previous_cut_mm": cut_position,
+                "new_cut_mm": chosen,
+                "removed_mm3": removed,
+            }
+        )
+        self.project.log(
+            "segmentation",
+            "Ручная коррекция нижней границы маски головного мозга",
+            parameters={
+                "previous_cut_mm": cut_position,
+                "new_cut_mm": chosen,
+                "removed_mm3": removed,
+            },
+        )
+        self.status_label.setText(
+            f"Граница маски мозга изменена на {chosen:.1f} мм "
+            f"(удалено {removed / 1000:.0f} см³)"
+        )
+
+
 
     def run_reconstruction(self) -> None:
         if self.project is None:
@@ -615,6 +820,18 @@ class MainWindow(QMainWindow):
             source = self._cache_dir() / "source.nii.gz"
         if not source.exists():
             QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
+            return
+        # The surfaces are built from the masks of the segmentation stage.  When
+        # they are missing the run would finish without a single surface, which
+        # looks like a failure of the button.
+        masks = self._cache_dir() / "masks"
+        if not masks.is_dir() or not any(masks.glob("*.nii.gz")):
+            QMessageBox.information(
+                self,
+                "Нет масок",
+                "Сначала выполните сегментацию: трёхмерная реконструкция строится "
+                "по маскам анатомических структур.",
+            )
             return
         from ...mri.pipeline import run_reconstruction
 
@@ -641,6 +858,13 @@ class MainWindow(QMainWindow):
                 self.project.register_mesh(key, path)
         self.viewer.reset_camera()
         self._refresh_anatomy_panel()
+        for warning in result.get("warnings", []):
+            self.project.warnings.append(warning)
+        if not self.surfaces:
+            message = "Реконструкция завершена, но ни одной поверхности построить не удалось"
+            self.status_label.setText(message)
+            self.project.warnings.append(message)
+            return
         self.status_label.setText(
             f"Реконструкция завершена: построено {len(self.surfaces)} поверхностей"
         )
@@ -721,20 +945,38 @@ class MainWindow(QMainWindow):
                 self, "Нет модели", "Сначала выполните трёхмерную реконструкцию."
             )
             return
-        if self.project.coordinate_system is None:
+
+        method = self.config.processing.placement_method
+        missing = missing_landmarks(self.project.landmarks, method)
+        if missing:
+            # The landmarks are estimated automatically; the user is asked to
+            # verify them afterwards.
             self._auto_detect_landmarks()
+            missing = missing_landmarks(self.project.landmarks, method)
+        if missing:
+            names = ", ".join(LANDMARK_LABELS.get(name, name) for name in missing)
+            QMessageBox.warning(
+                self,
+                "Не хватает ориентиров",
+                f"Для размещения электродов нужны ориентиры: {names}.\n\n"
+                "Задайте их вручную: меню «Ориентиры» → «Задать вручную».",
+            )
+            return
+        if self.project.coordinate_system is None:
+            self._rebuild_coordinate_system()
         if self.project.coordinate_system is None:
             return
 
         system_name = self.system_combo.currentText()
         system = get_system(system_name)
+        before = self.history.capture()
         try:
             result = place_electrodes(
                 system,
                 self.project.landmarks,
                 self.project.coordinate_system,
                 surface=surface,
-                method=self.config.processing.placement_method,
+                method=method,
                 surface_offset_mm=self.config.processing.surface_offset_mm,
                 project=self.config.processing.project_onto_surface,
             )
@@ -744,6 +986,9 @@ class MainWindow(QMainWindow):
 
         self.project.electrode_system = system_name
         self.project.electrodes = result.electrodes
+        # The placement is undoable: Cmd+Z restores the previous electrodes and
+        # keeps the landmarks.
+        self.history.commit("Размещение электродов", before)
         self.project.log(
             "electrodes",
             "Размещение электродов",
@@ -757,11 +1002,74 @@ class MainWindow(QMainWindow):
         for warning in result.warnings:
             self.project.warnings.append(warning)
 
+        self._warn_about_automatic_landmarks()
         self._refresh_electrodes()
         self.status_label.setText(
             f"Размещено {len(result.electrodes)} электродов (система {system_name})"
         )
         self._validate_electrodes()
+        self._report_placement_deviation(surface, system)
+
+    def _warn_about_automatic_landmarks(self) -> None:
+        """Warn the user when the placement relies on automatically found landmarks."""
+        if self.project is None:
+            return
+        automatic = [
+            name
+            for name, landmark in self.project.landmarks.items()
+            if landmark.source == "auto"
+        ]
+        if not automatic:
+            return
+        message = (
+            "Ориентиры определены автоматически ("
+            + ", ".join(sorted(automatic))
+            + "). Их положение следует проверить и скорректировать вручную: "
+            "точность размещения электродов определяется прежде всего назионом "
+            "и преаурикулярными точками."
+        )
+        self.project.warnings.append(message)
+        self.status_label.setText(message)
+
+    def _report_placement_deviation(self, surface, system) -> None:
+        """Compare the two placement methods and report the deviation.
+
+        The two methods are independent of each other; a large deviation means
+        that the landmarks or the surface do not fit together well.
+        """
+        if self.project is None or self.project.coordinate_system is None:
+            return
+        try:
+            deviations = compare_methods(
+                self.project.landmarks,
+                self.project.coordinate_system,
+                surface,
+                system.all_names(),
+            )
+        except Exception:  # noqa: BLE001 - the report is optional
+            return
+        if not deviations:
+            return
+        values = list(deviations.values())
+        worst = max(values)
+        average = sum(values) / len(values)
+        marker = "!" if worst > 15.0 else "✓"
+        self._append_quality_line(
+            f"{marker} Расхождение методов размещения: в среднем {average:.1f} мм, "
+            f"максимум {worst:.1f} мм ({len(values)} электродов)"
+        )
+        if worst > 15.0:
+            self.project.warnings.append(
+                f"Расхождение между методами размещения достигает {worst:.1f} мм - "
+                "проверьте положение ориентиров"
+            )
+
+    def _append_quality_line(self, line: str) -> None:
+        """Add a line to the quality control report."""
+        current = self.study_panel.qc_text.toPlainText()
+        self.study_panel.set_quality_report(
+            f"{current}\n{line}" if current else line
+        )
 
     def _validate_electrodes(self) -> None:
         if self.project is None:
@@ -781,6 +1089,7 @@ class MainWindow(QMainWindow):
 
     def _on_electrode_selected(self, name: str) -> None:
         self.viewer.scene.set_electrode_visible(name, True)
+        self.viewer.set_selected_electrode(name)
         self.viewer.render()
         electrode = self.project.electrode(name) if self.project else None
         if electrode is not None:
@@ -789,6 +1098,10 @@ class MainWindow(QMainWindow):
                 f"Y={electrode.position[1]:.1f} Z={electrode.position[2]:.1f} мм "
                 f"({electrode.hemisphere}, {electrode.source})"
             )
+
+    def _on_empty_clicked(self) -> None:
+        """Remove the highlight when the user clicks on the empty space."""
+        self.viewer.set_selected_electrode(None)
 
     def _on_electrode_picked(self, name: str) -> None:
         self.anatomy_panel.select_electrode(name)
@@ -847,6 +1160,42 @@ class MainWindow(QMainWindow):
             )
         self._refresh_anatomy_panel()
 
+    def _on_view_mode_changed(self, index: int) -> None:
+        """Switch the visualisation into one of the four modes."""
+        if self.project is None or index < 0:
+            return
+        mode = ViewMode(self.view_mode_combo.itemData(index))
+        selected = self._selected_structure_key()
+
+        apply_view_mode(self.project, mode, selected=selected)
+        for structure in self.project.structures:
+            self.viewer.set_surface_visibility(structure.key, structure.visible)
+
+        if mode is ViewMode.SLICE_INSPECTION:
+            for check in self.slice_checks.values():
+                check.setChecked(True)
+            self._refresh_slice_sliders()
+        elif mode is ViewMode.MRI_OVERLAY:
+            # The MRI is drawn behind the mask: the slice planes of the
+            # source volume are switched on and only the selected structure
+            # stays visible on top of them.
+            for check in self.slice_checks.values():
+                check.setChecked(True)
+            self._refresh_slice_sliders()
+        else:
+            for check in self.slice_checks.values():
+                check.setChecked(False)
+
+        self._refresh_anatomy_panel()
+        self.status_label.setText(f"Режим просмотра: {mode.label}")
+
+    def _selected_structure_key(self) -> str | None:
+        """The key of the structure that is selected in the tree."""
+        item = self.anatomy_panel.tree.currentItem()
+        if item is None:
+            return None
+        return item.data(0, Qt.UserRole)
+
     def _on_structure_visibility(self, key: str, visible: bool) -> None:
         if self.project is None:
             return
@@ -870,14 +1219,60 @@ class MainWindow(QMainWindow):
         if structure is not None:
             structure.color = tuple(float(c) for c in color)
         self.viewer.set_surface_color(key, color)
+        # The tree shows the colour of the structure: it has to be refreshed,
+        # otherwise the panel looks unchanged.
+        self.anatomy_panel.refresh_structure_color(key, color)
 
     # -- slices ----------------------------------------------------------------
     def _on_slice_moved(self, plane: str, value: int) -> None:
         low, high = self.viewer.slices.range(plane)
         position = low + (high - low) * (value + 1000) / 2000.0
-        self.viewer.slices.set_position(plane, position)
-        self.viewer.slices.set_plane(plane, True)
+        position = self.viewer.slices.set_position(plane, position)
+        # Moving a slider is the natural way to ask for the slice, so the
+        # plane becomes visible.
+        check = self.slice_checks.get(plane)
+        if check is not None and not check.isChecked():
+            check.setChecked(True)
+        else:
+            self.viewer.slices.set_plane(plane, True)
+            self.viewer.render()
+        self._update_slice_label(plane)
+
+    def _on_slice_visibility_changed(self, checked: bool) -> None:
+        """Show or hide the slice plane of the checkbox that was toggled."""
+        box = self.sender()
+        plane = box.property("slicePlane") if box is not None else None
+        if not plane:
+            return
+        self.viewer.slices.set_plane(str(plane), bool(checked))
         self.viewer.render()
+
+    def _update_slice_label(self, plane: str) -> None:
+        label = self.slice_labels.get(plane)
+        if label is None:
+            return
+        low, high = self.viewer.slices.range(plane)
+        if high <= low:
+            label.setText("—")
+            return
+        label.setText(f"{self.viewer.slices.position(plane):.1f} мм")
+
+    # -- camera ----------------------------------------------------------------
+    def _on_reset_view(self) -> None:
+        self.viewer.reset_camera()
+        self._update_zoom_label()
+
+    def _on_zoom_in(self) -> None:
+        self.viewer.zoom(1.25)
+        self._update_zoom_label()
+
+    def _on_zoom_out(self) -> None:
+        self.viewer.zoom(1 / 1.25)
+        self._update_zoom_label()
+
+    def _update_zoom_label(self) -> None:
+        factor = self.viewer.zoom_factor()
+        self.view_label.setText(f"Масштаб: {factor:.2f}×")
 
     # -- export ----------------------------------------------------------------
     def export_data(self) -> None:
@@ -979,17 +1374,22 @@ class MainWindow(QMainWindow):
     # -- history -------------------------------------------------------------------
     def _capture_state(self) -> dict:
         if self.project is None:
-            return {"electrodes": [], "landmarks": {}}
+            return {"electrodes": [], "landmarks": {}, "coordinate_system": None}
+        system = self.project.coordinate_system
         return {
             "electrodes": [e.to_dict() for e in self.project.electrodes],
             "landmarks": {k: v.to_dict() for k, v in self.project.landmarks.items()},
+            "coordinate_system": system.to_dict() if system is not None else None,
         }
 
     def _restore_state(self, state: dict) -> None:
         if self.project is None:
             return
         from ...core.project import Electrode as ElectrodeClass
-        from ...core.coordinate_system import Landmark as LandmarkClass
+        from ...core.coordinate_system import (
+            HeadCoordinateSystem,
+            Landmark as LandmarkClass,
+        )
 
         self.project.electrodes = [
             ElectrodeClass.from_dict(data) for data in state.get("electrodes", [])
@@ -998,7 +1398,17 @@ class MainWindow(QMainWindow):
             key: LandmarkClass.from_dict(value)
             for key, value in state.get("landmarks", {}).items()
         }
+        system_data = state.get("coordinate_system")
+        self.project.coordinate_system = (
+            HeadCoordinateSystem.from_dict(system_data) if system_data else None
+        )
+        # The landmarks are drawn in the scene as well; they have to follow the
+        # state, otherwise stale markers stay on the model after an undo.
+        self.viewer.scene.clear_landmarks()
+        for name, landmark in self.project.landmarks.items():
+            self.viewer.add_landmark(name, landmark.position)
         self._refresh_electrodes()
+        self.study_panel.update_project_info(self.project)
 
     def undo(self) -> None:
         label = self.history.undo()

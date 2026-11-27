@@ -43,10 +43,10 @@ def main() -> int:
     if not phantom.exists():
         sitk.WriteImage(make_phantom(2.0), str(phantom), True)
     if not (work / "preprocessed.nii.gz").exists():
-        run_preprocessing(str(phantom), str(work), {"denoise": False, "bias_field_iterations": 2})
+        run_preprocessing(str(phantom), str(work), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"})
     if not (work / "meshes" / "skin.npz").exists():
-        run_segmentation(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False})
-        run_reconstruction(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False})
+        run_segmentation(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False, "brain_extraction_mode": "legacy"})
+        run_reconstruction(str(work / "preprocessed.nii.gz"), str(work), {"denoise": False, "brain_extraction_mode": "legacy"})
 
     viewer = ViewerWidget()
     viewer.resize(900, 750)

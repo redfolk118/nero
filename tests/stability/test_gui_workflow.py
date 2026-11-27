@@ -46,7 +46,7 @@ def processed(window_factory, phantom_file, tmp_path_factory):
 
     outcome = run_task(
         window, "Предобработка", run_preprocessing,
-        (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "bias_field_iterations": 2}),
+        (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"}),
         window._on_preprocess_done, timeout=300,
     )
     assert not outcome.failed, outcome.error
@@ -54,14 +54,14 @@ def processed(window_factory, phantom_file, tmp_path_factory):
 
     outcome = run_task(
         window, "Сегментация", run_segmentation,
-        (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False}),
+        (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}),
         window._on_segmentation_done, timeout=300,
     )
     assert not outcome.failed, outcome.error
 
     outcome = run_task(
         window, "Реконструкция", run_reconstruction,
-        (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False}),
+        (str(cache / "preprocessed.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}),
         window._on_reconstruction_done, timeout=300,
     )
     assert not outcome.failed, outcome.error

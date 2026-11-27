@@ -187,6 +187,11 @@
   },
   "active": "b5bc9e0284cb3bf6",
   "lastOpenFiles": [
+    "docs/electrode_dragging.md",
+    "tests/integration/__pycache__/test_gui_controls.cpython-314-pytest-9.2.0.pyc",
+    "tests/integration/test_gui_controls.py",
+    "tests/unit/__pycache__/test_mri_loaders.cpython-314-pytest-9.2.0.pyc",
+    "tests/unit/test_mri_loaders.py",
     "docs/CODE_OVERVIEW.md",
     "docs/installation.md",
     "docs/about.md",

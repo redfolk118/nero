@@ -37,13 +37,13 @@ def pipeline_output(tmp_path_factory, phantom_image_path):
 
     import_result = run_import(str(phantom_image_path), str(workdir))
     preprocess_result = run_preprocessing(
-        import_result["volume"], str(workdir), {"denoise": False, "bias_field_iterations": 2}
+        import_result["volume"], str(workdir), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"}
     )
     segmentation_result = run_segmentation(
-        preprocess_result["volume"], str(workdir), {"denoise": False}
+        preprocess_result["volume"], str(workdir), {"denoise": False, "brain_extraction_mode": "legacy"}
     )
     reconstruction_result = run_reconstruction(
-        preprocess_result["volume"], str(workdir), {"denoise": False}
+        preprocess_result["volume"], str(workdir), {"denoise": False, "brain_extraction_mode": "legacy"}
     )
     return {
         "dir": workdir,
@@ -107,13 +107,13 @@ def test_electrode_placement_on_the_scalp(pipeline_output, phantom_landmark_posi
     positions = np.array([e.position for e in result.electrodes])
     assert np.all(np.isfinite(positions))
 
-    # every measurement electrode must lie on the scalp surface; the
-    # reference and ground electrodes are positioned relative to the ears and
-    # may therefore be a few millimetres away from it
+    # every measurement electrode must lie on the scalp surface; the reference
+    # electrodes sit at the earlobes and the mastoids, which are outside of the
+    # scalp (the phantom has no ears), and the ground sits on the forehead
     measurement = [e.distance_to_surface for e in result.electrodes if e.kind == "measurement"]
     others = [e.distance_to_surface for e in result.electrodes if e.kind != "measurement"]
     assert max(measurement) < 2.0
-    assert max(others) < 10.0
+    assert max(others) < 15.0
 
     # the midline electrodes must be close to the sagittal plane
     for electrode in result.electrodes:

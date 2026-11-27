@@ -97,13 +97,13 @@ def main() -> int:
             problems.append(f"import #{i} failed: {outcome.error}")
             break
         outcome = run_task(window, "segment", run_segmentation,
-                           (str(cache / "source.nii.gz"), str(cache), {"denoise": False}),
+                           (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}),
                            window._on_segmentation_done, timeout=180)
         if outcome.failed:
             problems.append(f"segmentation #{i} failed: {outcome.error}")
             break
         outcome = run_task(window, "reconstruct", run_reconstruction,
-                           (str(cache / "source.nii.gz"), str(cache), {"denoise": False}),
+                           (str(cache / "source.nii.gz"), str(cache), {"denoise": False, "brain_extraction_mode": "legacy"}),
                            window._on_reconstruction_done, timeout=180)
         if outcome.failed:
             problems.append(f"reconstruction #{i} failed: {outcome.error}")

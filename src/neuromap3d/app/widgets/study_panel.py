@@ -109,7 +109,12 @@ class StudyPanel(QWidget):
 
     # -- state -----------------------------------------------------------
     def set_buttons_enabled(self, enabled: bool) -> None:
-        """Enable the processing steps (only if there is data to process)."""
+        """Remember whether the data needed by the processing steps is there.
+
+        The buttons stay clickable in any case: a disabled button would react
+        to a click with nothing at all, while the window can explain what is
+        still missing.
+        """
         self._steps_enabled = bool(enabled)
         self._apply_button_state()
 
@@ -123,12 +128,25 @@ class StudyPanel(QWidget):
         self._apply_button_state()
 
     def _apply_button_state(self) -> None:
-        enabled = self._steps_enabled and not self._processing_active
+        enabled = not self._processing_active
         self.preprocess_button.setEnabled(enabled)
         self.segment_button.setEnabled(enabled)
         self.reconstruct_button.setEnabled(enabled)
         self.electrode_button.setEnabled(enabled)
         self.cancel_button.setEnabled(self._processing_active)
+
+        hint = (
+            ""
+            if self._steps_enabled
+            else "Сначала импортируйте исследование МРТ."
+        )
+        for button in (
+            self.preprocess_button,
+            self.segment_button,
+            self.reconstruct_button,
+            self.electrode_button,
+        ):
+            button.setToolTip(hint)
 
     def set_progress(self, value: float, message: str = "") -> None:
         self.progress.setValue(int(max(0.0, min(1.0, value)) * 100))

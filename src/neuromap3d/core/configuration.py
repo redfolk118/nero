@@ -39,6 +39,28 @@ class ProcessingConfig:
     fill_holes: bool = True
     brain_threshold_method: str = "otsu"
     brain_manual_threshold: float = 0.45
+    #: ``"automatic"`` uses the SynthStrip backend, ``"legacy"`` the
+    #: classical morphological algorithm of NeuroMap 3D.  The absence of the
+    #: backend is never replaced silently by the other algorithm.
+    brain_extraction_mode: str = "automatic"
+    #: Number of CPU threads of the SynthStrip inference.  ``0`` leaves the
+    #: choice to the backend (all available cores).  The threads influence the
+    #: speed of the inference, not its peak memory.
+    synthstrip_threads: int = 0
+    #: Memory that the SynthStrip inference may use, in megabytes.  ``0``
+    #: derives the budget from the physical memory of the machine.  When the
+    #: tensor of the backend does not fit into the budget, the inference runs
+    #: on a coarser conform, which reduces the peak memory at the price of
+    #: the precision of the boundary.
+    synthstrip_memory_budget_mb: int = 0
+    #: Resolution of the conform of the SynthStrip backend, in millimetres.
+    #: ``0`` lets the program choose the coarsest resolution that fits into
+    #: the memory budget; a value above zero forces it.
+    synthstrip_conform_mm: float = 0.0
+    #: Confidence that is required before the neck is cut automatically.
+    neck_confidence_threshold: float = 0.70
+    #: Remove the neck from the external surface of the head.
+    cut_neck_from_head: bool = True
     use_freesurfer: bool = False
     freesurfer_subjects_dir: str = ""
 

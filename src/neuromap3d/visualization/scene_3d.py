@@ -28,6 +28,10 @@ VIEW_PRESETS: dict[str, dict] = {
 }
 
 
+#: Ambient term of an electrode sphere; the selected one is brighter.
+_ELECTRODE_AMBIENT = 0.15
+
+
 class Scene3D:
     """Manages everything that is displayed in the 3D view.
 
@@ -59,6 +63,9 @@ class Scene3D:
         self.landmark_actors: dict[str, vtk.vtkActor] = {}
         self.show_labels = False
         self.electrode_radius = 4.0
+        self._selected_electrode: str | None = None
+        self._halo_actor: vtk.vtkActor | None = None
+        self._base_view_angle = 30.0
 
     # -- rendering -------------------------------------------------------
     def set_viewport_size(self, width: int, height: int) -> None:
@@ -173,7 +180,6 @@ class Scene3D:
         """Add (or move) an electrode."""
         rgb = color or color_for_hemisphere("midline")
         if name in self.electrode_actors:
-            self.electrode_actors[name].GetPosition()
             self._move_electrode_actor(name, position)
             self.electrode_colors[name] = rgb
             return self.electrode_actors[name]
@@ -220,6 +226,72 @@ class Scene3D:
         if label is not None:
             label.SetVisibility(bool(visible) and self.show_labels)
 
+    # -- selection --------------------------------------------------------
+    def set_selected_electrode(self, name: str | None) -> None:
+        """Highlight the selected electrode on the model.
+
+        The electrode keeps its position and its size: it is only brightened
+        and surrounded by a thin halo that hugs it.  Enlarging it would lift it
+        visually off the scalp and would no longer show where the electrode
+        really sits.  The previous selection is restored.
+        """
+        name = name or None
+        if name == self._selected_electrode:
+            return
+
+        previous = self._selected_electrode
+        self._selected_electrode = name
+
+        if previous is not None:
+            actor = self.electrode_actors.get(previous)
+            if actor is not None:
+                actor.SetScale(1.0)
+                base = self.electrode_colors.get(previous, (0.8, 0.8, 0.8))
+                prop = actor.GetProperty()
+                prop.SetColor(*base)
+                prop.SetAmbient(_ELECTRODE_AMBIENT)
+
+        actor = self.electrode_actors.get(name) if name else None
+        if actor is None:
+            self._hide_halo()
+            return
+
+        base = self.electrode_colors.get(name, (0.8, 0.8, 0.8))
+        prop = actor.GetProperty()
+        prop.SetColor(*[min(1.0, 0.55 * c + 0.45) for c in base])
+        prop.SetAmbient(0.55)
+        self._show_halo(actor.GetPosition(), base)
+
+    def _show_halo(self, position, color) -> None:
+        """Show the glowing shell around the selected electrode.
+
+        The shell is only slightly larger than the electrode itself, so that
+        the electrode does not appear to be lifted off the scalp.
+        """
+        if self._halo_actor is None:
+            source = vtk.vtkSphereSource()
+            source.SetRadius(self.electrode_radius * 1.12)
+            source.SetThetaResolution(24)
+            source.SetPhiResolution(24)
+            mapper = vtk.vtkPolyDataMapper()
+            mapper.SetInputConnection(source.GetOutputPort())
+            actor = vtk.vtkActor()
+            actor.SetMapper(mapper)
+            prop = actor.GetProperty()
+            prop.SetOpacity(0.32)
+            prop.SetSpecular(0.4)
+            prop.SetSpecularPower(20)
+            actor.SetPickable(False)
+            self._halo_actor = actor
+            self.renderer.AddActor(actor)
+        self._halo_actor.SetPosition(*[float(v) for v in position])
+        self._halo_actor.GetProperty().SetColor(*color)
+        self._halo_actor.SetVisibility(True)
+
+    def _hide_halo(self) -> None:
+        if self._halo_actor is not None:
+            self._halo_actor.SetVisibility(False)
+
     def set_labels_visible(self, visible: bool) -> None:
         self.show_labels = bool(visible)
         for name, label in self.electrode_labels.items():
@@ -234,10 +306,15 @@ class Scene3D:
         if label is not None:
             self.renderer.RemoveActor(label)
         self.electrode_colors.pop(name, None)
+        if self._selected_electrode == name:
+            self._selected_electrode = None
+            self._hide_halo()
 
     def clear_electrodes(self) -> None:
         for name in list(self.electrode_actors):
             self.remove_electrode(name)
+        self._selected_electrode = None
+        self._hide_halo()
 
     # -- landmarks -------------------------------------------------------
     def add_landmark(self, name: str, position, visible: bool = True) -> vtk.vtkActor:
@@ -270,6 +347,16 @@ class Scene3D:
 
     def reset_camera(self) -> None:
         self.renderer.ResetCamera()
+        camera = self.renderer.GetActiveCamera()
+        self._base_view_angle = float(camera.GetViewAngle()) or 30.0
+
+    def zoom_factor(self) -> float:
+        """Current magnification relative to the reset view (1.0 = default)."""
+        camera = self.renderer.GetActiveCamera()
+        angle = float(camera.GetViewAngle())
+        if angle <= 1e-6:
+            return 1.0
+        return float(self._base_view_angle) / angle
 
     def set_view(self, preset: str) -> None:
         """Set the camera to one of the anatomical views."""
@@ -288,9 +375,12 @@ class Scene3D:
         camera.SetFocalPoint(*center)
         camera.SetPosition(*(center + direction * distance))
         camera.SetViewUp(*up)
+        # A preset always shows the model in the default magnification.
+        camera.SetViewAngle(self._base_view_angle or 30.0)
         self.renderer.ResetCameraClippingRange()
 
     def zoom(self, factor: float) -> None:
+        """Change the magnification (a factor above one moves closer)."""
         camera = self.renderer.GetActiveCamera()
         camera.Zoom(factor)
         self.renderer.ResetCameraClippingRange()

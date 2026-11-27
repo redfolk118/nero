@@ -14,6 +14,7 @@ __all__ = [
     "ElectrodeSystem",
     "TemplateData",
     "load_template",
+    "ground_position",
     "get_system",
     "available_systems",
 ]
@@ -76,6 +77,26 @@ def _estimate_template_inion(electrodes: dict[str, np.ndarray]) -> np.ndarray:
     center_y, center_z = solution.x[0], solution.x[1]
     semi_axis = float(np.exp(solution.x[2]))
     return np.array([0.0, center_y - semi_axis, center_z])
+
+
+def ground_position(template: TemplateData) -> np.ndarray:
+    """Position of the ground electrode on the forehead.
+
+    The ground is not part of the reference template, it is synthesised: it
+    lies between Fpz and the brow, on the line through the nasion, so that it
+    sits on the forehead and does not overlap the measurement electrodes.  The
+    distance is a fraction of the vertex-to-Fpz distance, which keeps the
+    ground on the forehead for every head size.
+    """
+    fpz = template.electrodes["Fpz"]
+    cz = template.electrodes["Cz"]
+    nasion = template.fiducials["nasion"]
+    direction = nasion - fpz
+    length = float(np.linalg.norm(direction))
+    if length < 1e-6:
+        return fpz.copy()
+    step = 0.15 * float(np.linalg.norm(cz - fpz))
+    return fpz + step * (direction / length)
 
 
 @lru_cache(maxsize=1)

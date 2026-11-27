@@ -96,10 +96,16 @@ def load_nifti(
 
 
 def _orientation_label(direction: np.ndarray) -> str:
-    """Human readable orientation label (RAS) of the volume."""
+    """Human readable orientation label of the volume.
+
+    One letter per voxel axis (x, y, z of the image grid) telling where that
+    axis points in the patient frame: ``R``/``L``, ``A``/``P``, ``S``/``I``.
+    """
+    pairs = {0: ("R", "L"), 1: ("A", "P"), 2: ("S", "I")}
     labels = []
-    for axis, (positive, negative) in enumerate((("R", "L"), ("A", "P"), ("S", "I"))):
+    for axis in range(3):
         column = direction[:, axis]
         dominant = int(np.argmax(np.abs(column)))
+        positive, negative = pairs[dominant]
         labels.append(positive if column[dominant] >= 0 else negative)
     return "".join(labels)

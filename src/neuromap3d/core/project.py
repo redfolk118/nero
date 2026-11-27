@@ -64,6 +64,7 @@ class StructureKind(str, Enum):
     WHITE_MATTER = "white_matter"
     CEREBELLUM = "cerebellum"
     BRAINSTEM = "brainstem"
+    SPINAL_CORD = "spinal_cord"
     VENTRICLES = "ventricles"
     CSF = "csf"
 
@@ -81,6 +82,7 @@ class StructureKind(str, Enum):
             StructureKind.WHITE_MATTER: "Белое вещество",
             StructureKind.CEREBELLUM: "Мозжечок",
             StructureKind.BRAINSTEM: "Ствол мозга",
+            StructureKind.SPINAL_CORD: "Спинной мозг",
             StructureKind.VENTRICLES: "Желудочковая система",
             StructureKind.CSF: "Спинномозговая жидкость",
         }[self]
@@ -99,10 +101,18 @@ class Structure:
     mesh_key: str | None = None
     confidence: float | None = None
     notes: str = ""
+    #: Provenance of the structure: ``actual`` (derived from the image
+    #: data), ``estimated`` (geometric approximation) or ``unavailable``.
+    status: str = "actual"
 
     @property
     def label(self) -> str:
         return self.kind.label
+
+    @property
+    def is_estimated(self) -> bool:
+        """True when the structure is only an approximation."""
+        return self.status == "estimated"
 
     def to_dict(self) -> dict:
         return {
@@ -116,6 +126,7 @@ class Structure:
             "mesh_key": self.mesh_key,
             "confidence": self.confidence,
             "notes": self.notes,
+            "status": self.status,
         }
 
     @classmethod
@@ -130,6 +141,7 @@ class Structure:
             mesh_key=data.get("mesh_key"),
             confidence=data.get("confidence"),
             notes=data.get("notes", ""),
+            status=data.get("status", "actual"),
         )
 
 

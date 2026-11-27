@@ -277,21 +277,57 @@ def estimate_landmarks(
         local = verts - verts.mean(axis=0)
         origin, axes = verts.mean(axis=0), np.eye(3)
 
-    def _top(mask: np.ndarray) -> np.ndarray:
+    # The preauricular points are the most lateral vertices; they also give the
+    # height of the ears, which is the reference level for the other landmarks.
+    lpa_idx = int(np.argmin(local[:, 0]))
+    rpa_idx = int(np.argmax(local[:, 0]))
+    lpa = local[lpa_idx]
+    rpa = local[rpa_idx]
+    ear_level = float((lpa[2] + rpa[2]) / 2.0)
+    head_height = float(local[:, 2].max() - ear_level)
+    if head_height <= 1e-6:
+        head_height = float(local[:, 2].max() - local[:, 2].min())
+    half_width = float(max(abs(lpa[0]), abs(rpa[0]), 1.0))
+    midline = np.abs(local[:, 0]) <= 0.25 * half_width
+
+    def _profile_point(mask: np.ndarray, anterior: bool) -> np.ndarray:
+        """Most extreme midline point of the front or the back of the head.
+
+        The nasion and the inion are located on the mid-sagittal profile at the
+        height of the eyes and of the ears respectively.  Searching the whole
+        front of the head would end up on the nose or on the crown, therefore
+        the search is limited to a band above the ears.
+        """
         idx = np.where(mask)[0]
         if idx.size == 0:
             raise ValueError("empty landmark search region")
-        best = idx[np.argmax(local[idx, 2])]
+        column = 1 if anterior else -1
+        best = idx[np.argmax(column * local[idx, 1])]
         return local[best]
 
+    # The nasion sits roughly 30 % of the ear-to-vertex distance above the
+    # ears, the inion roughly at the height of the ears.
     front = local[:, 1] > np.percentile(local[:, 1], 80)
     back = local[:, 1] < np.percentile(local[:, 1], 20)
+    nasion_band = midline & (local[:, 2] > ear_level + 0.12 * head_height)
+    inion_band = midline & (local[:, 2] > ear_level - 0.05 * head_height) & (
+        local[:, 2] < ear_level + 0.30 * head_height
+    )
+
+    # The bands are empty for unusual surfaces (for example a cropped head);
+    # in that case the plain front and back regions are used.
+    nasion_mask = nasion_band & front
+    if not nasion_mask.any():
+        nasion_mask = front
+    inion_mask = inion_band & back
+    if not inion_mask.any():
+        inion_mask = back
 
     candidates = {
-        "nasion": _top(front),
-        "inion": _top(back),
-        "lpa": local[np.argmin(local[:, 0])],
-        "rpa": local[np.argmax(local[:, 0])],
+        "nasion": _profile_point(nasion_mask, anterior=True),
+        "inion": _profile_point(inion_mask, anterior=False),
+        "lpa": lpa,
+        "rpa": rpa,
     }
 
     landmarks: dict[str, Landmark] = {}

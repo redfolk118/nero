@@ -31,9 +31,16 @@ def create_electrode_actor(
     color: tuple[float, float, float] = (0.8, 0.8, 0.8),
     resolution: int = 24,
 ) -> vtk.vtkActor:
-    """Create the sphere of a single electrode."""
+    """Create the sphere of a single electrode.
+
+    The sphere is built around the origin and the actor is placed at the
+    position of the electrode.  The transform of an actor is added to its
+    geometry, so a sphere that already carries the position would be shifted
+    by it a second time - and scaling the actor would move the electrode away
+    from the scalp instead of enlarging it in place.
+    """
     source = vtk.vtkSphereSource()
-    source.SetCenter(*[float(v) for v in position])
+    source.SetCenter(0.0, 0.0, 0.0)
     source.SetRadius(float(radius))
     source.SetThetaResolution(resolution)
     source.SetPhiResolution(resolution)
@@ -43,6 +50,7 @@ def create_electrode_actor(
 
     actor = vtk.vtkActor()
     actor.SetMapper(mapper)
+    actor.SetPosition(*[float(v) for v in position])
     actor.GetProperty().SetColor(*color)
     actor.GetProperty().SetSpecular(0.25)
     actor.GetProperty().SetSpecularPower(12)
@@ -75,9 +83,13 @@ def create_landmark_actor(
     color: tuple[float, float, float] = (1.0, 0.85, 0.2),
     radius: float = 3.0,
 ) -> vtk.vtkActor:
-    """Create the marker of an anatomical landmark."""
+    """Create the marker of an anatomical landmark.
+
+    As with the electrodes the sphere is built around the origin and the actor
+    carries the position, so that moving the marker does not shift it twice.
+    """
     source = vtk.vtkSphereSource()
-    source.SetCenter(*[float(v) for v in position])
+    source.SetCenter(0.0, 0.0, 0.0)
     source.SetRadius(float(radius))
     source.SetThetaResolution(16)
     source.SetPhiResolution(16)
@@ -87,6 +99,7 @@ def create_landmark_actor(
 
     actor = vtk.vtkActor()
     actor.SetMapper(mapper)
+    actor.SetPosition(*[float(v) for v in position])
     actor.GetProperty().SetColor(*color)
     actor.GetProperty().SetAmbient(0.4)
     actor.SetPickable(True)

@@ -131,7 +131,11 @@ def validate_electrodes(
         _, _, distances = project_points_to_surface(points, surface)
         for electrode, distance in zip(electrodes, distances):
             electrode.distance_to_surface = float(distance)
-            if distance > tolerance_mm:
+            # The reference electrodes (earlobes, mastoids) and the ground
+            # electrode are placed relative to the ears and the forehead, not
+            # on the scalp, therefore they use a larger tolerance.
+            limit = tolerance_mm if electrode.kind == "measurement" else 30.0
+            if distance > limit:
                 report.add(
                     electrode.name,
                     "warning",
@@ -182,6 +186,10 @@ def validate_electrodes(
             nearest = float(np.min(distances[index]))
             if nearest < min_spacing_mm:
                 other = electrodes[int(np.argmin(distances[index]))]
+                # The ground electrode is deliberately placed close to Fpz and
+                # is not a measurement channel: the spacing rule does not apply.
+                if "ground" in (electrode.kind, other.kind):
+                    continue
                 report.add(
                     electrode.name,
                     "warning",
