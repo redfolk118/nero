@@ -39,8 +39,16 @@ def pipeline_output(tmp_path_factory, phantom_image_path):
     preprocess_result = run_preprocessing(
         import_result["volume"], str(workdir), {"denoise": False, "bias_field_iterations": 2, "brain_extraction_mode": "legacy"}
     )
+    from neuromap3d.core.project import SeriesInfo, StudyInfo
+
+    series = SeriesInfo.from_dict(import_result["series"])
+    series.weighting = "T1w"
+    study = StudyInfo(series=[series], active_series_uid=series.uid)
     segmentation_result = run_segmentation(
-        preprocess_result["volume"], str(workdir), {"denoise": False, "brain_extraction_mode": "legacy"}
+        preprocess_result["volume"],
+        str(workdir),
+        {"denoise": False, "brain_extraction_mode": "legacy"},
+        study=study,
     )
     reconstruction_result = run_reconstruction(
         preprocess_result["volume"], str(workdir), {"denoise": False, "brain_extraction_mode": "legacy"}
@@ -69,6 +77,7 @@ def test_preprocessing_keeps_resolution(pipeline_output):
 
 
 def test_segmentation_produces_masks(pipeline_output):
+    assert pipeline_output["segmentation"]["parameters"]["skull_method"] == "dark_band"
     masks = pipeline_output["segmentation"]["masks"]
     for key in ("skin", "brain", "skull"):
         assert key in masks, f"missing mask: {key}"

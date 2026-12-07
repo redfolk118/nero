@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QScrollArea,
     QSpinBox,
     QTabWidget,
     QVBoxLayout,
@@ -17,6 +18,8 @@ from PySide6.QtWidgets import (
 )
 
 from ...core.configuration import ProcessingConfig
+from ...segmentation.charm import WHOLE_HEAD_MODE
+from ...segmentation.combined import COMBINED_MODE, FULL_HEAD_MODES
 
 __all__ = ["SettingsDialog"]
 
@@ -69,7 +72,6 @@ class SettingsDialog(QDialog):
         self.resample_check = QCheckBox("Изменить разрешение (изменяет исходную геометрию)")
         self.resample_check.setChecked(config.resample)
         pre_form.addRow(self.resample_check)
-        tabs.addTab(pre, "Предобработка")
 
         # -- segmentation ---------------------------------------------------
         seg = QWidget()
@@ -91,6 +93,44 @@ class SettingsDialog(QDialog):
             0 if config.brain_extraction_mode == "automatic" else 1
         )
         seg_form.addRow("Выделение мозга:", self.brain_extraction)
+
+        self.brain_regions = QComboBox()
+        self.brain_regions.addItem(
+            "Геометрический (без внешних инструментов)", "geometric"
+        )
+        self.brain_regions.addItem(
+            "SynthSeg (FreeSurfer) — атласная сегментация", "synthseg"
+        )
+        self.brain_regions.setCurrentIndex(
+            0 if config.brain_regions_mode != "synthseg" else 1
+        )
+        self.brain_regions.setToolTip(
+            "В режиме Automatic SynthSeg выделяет участки мозга, желудочки "
+            "и ликвор (метка 24) на T1, T2 и FLAIR. "
+            "Для этого требуется mri_synthseg версии 2.0 или новее."
+        )
+        seg_form.addRow("Участки мозга:", self.brain_regions)
+
+        self.skull_mode = QComboBox()
+        self.skull_mode.addItem("FreeSurfer + CHARM — полная анатомическая модель", COMBINED_MODE)
+        self.skull_mode.addItem("Встроенный метод по типу снимка", "automatic")
+        self.skull_mode.addItem("Только череп — CHARM (T1)", "charm")
+        self.skull_mode.addItem("Вся голова — CHARM (T1)", WHOLE_HEAD_MODE)
+        index = self.skull_mode.findData(config.skull_mode)
+        self.skull_mode.setCurrentIndex(index if index >= 0 else self.skull_mode.findData("automatic"))
+        self.skull_mode.setToolTip(
+            "В режиме «Вся голова» маски строятся из одной карты тканей CHARM. "
+            "Для полной модели также требуется FreeSurfer. CHARM использует снимок T1."
+        )
+        seg_form.addRow("Сегментация головы:", self.skull_mode)
+
+        self.freesurfer_classic = QCheckBox("Классический recon-all (меньше памяти)")
+        self.freesurfer_classic.setChecked(config.freesurfer_classic)
+        self.freesurfer_classic.setToolTip(
+            "Запускает FreeSurfer с параметром -no-v8. Шаг сетки остаётся 1 мм, "
+            "а классическая обработка может занять больше времени."
+        )
+        seg_form.addRow(self.freesurfer_classic)
 
         self.synthstrip_threads = QSpinBox()
         self.synthstrip_threads.setRange(0, 64)
@@ -152,13 +192,14 @@ class SettingsDialog(QDialog):
         self.cut_neck = QCheckBox("Удалять шею из внешней модели головы")
         self.cut_neck.setChecked(config.cut_neck_from_head)
         seg_form.addRow(self.cut_neck)
+        self.skull_mode.currentIndexChanged.connect(self._update_segmentation_controls)
+        self._update_segmentation_controls()
 
         self.decimation = QDoubleSpinBox()
         self.decimation.setRange(0.05, 1.0)
         self.decimation.setSingleStep(0.05)
         self.decimation.setValue(config.decimation_target)
         seg_form.addRow("Прореживание поверхности:", self.decimation)
-        tabs.addTab(seg, "Сегментация")
 
         # -- electrodes ------------------------------------------------------
         eeg = QWidget()
@@ -189,7 +230,17 @@ class SettingsDialog(QDialog):
         self.surface_offset.setSingleStep(0.5)
         self.surface_offset.setValue(config.surface_offset_mm)
         eeg_form.addRow("Отступ над поверхностью (мм):", self.surface_offset)
-        tabs.addTab(eeg, "Электроды")
+        for page, title in (
+            (pre, "Предобработка"),
+            (seg, "Сегментация"),
+            (eeg, "Электроды"),
+        ):
+            page.layout().setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
+            scroll = QScrollArea()
+            scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+            scroll.setWidgetResizable(True)
+            scroll.setWidget(page)
+            tabs.addTab(scroll, title)
 
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         buttons.accepted.connect(self.accept)
@@ -209,6 +260,9 @@ class SettingsDialog(QDialog):
         config.close_radius_mm = self.close_radius.value()
         config.use_freesurfer = self.freesurfer_check.isChecked()
         config.brain_extraction_mode = self.brain_extraction.currentData()
+        config.brain_regions_mode = self.brain_regions.currentData()
+        config.skull_mode = self.skull_mode.currentData()
+        config.freesurfer_classic = self.freesurfer_classic.isChecked()
         config.synthstrip_threads = self.synthstrip_threads.value()
         config.synthstrip_memory_budget_mb = self.synthstrip_memory.value()
         config.synthstrip_conform_mm = self.synthstrip_conform.value()
@@ -220,6 +274,18 @@ class SettingsDialog(QDialog):
         config.project_onto_surface = self.project_surface.isChecked()
         config.surface_offset_mm = self.surface_offset.value()
         return config
+
+    def _update_segmentation_controls(self) -> None:
+        mode = self.skull_mode.currentData()
+        standard = mode not in FULL_HEAD_MODES
+        self.freesurfer_classic.setVisible(mode == COMBINED_MODE)
+        for control in (
+            self.brain_extraction, self.brain_regions, self.close_radius,
+            self.synthstrip_threads, self.synthstrip_memory, self.synthstrip_conform,
+            self.neck_threshold, self.cut_neck,
+        ):
+            control.setEnabled(standard)
+        self.backend_status.setVisible(standard)
 
     def _update_backend_status(self) -> None:
         """Show whether the SynthStrip backend is available."""

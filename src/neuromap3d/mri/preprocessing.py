@@ -23,6 +23,7 @@ import SimpleITK as sitk
 
 from ..core.configuration import ProcessingConfig
 from ..core.project import ProcessingRecord
+from .thresholds import minimum_intensity_mask
 
 __all__ = ["PreprocessResult", "preprocess", "compute_head_mask"]
 
@@ -59,9 +60,7 @@ def compute_head_mask(
     if threshold is None:
         threshold = _threshold_otsu(image)
 
-    binary = sitk.BinaryThreshold(
-        image, lowerThreshold=threshold, upperThreshold=float("inf"), insideValue=1, outsideValue=0
-    )
+    binary = minimum_intensity_mask(image, threshold)
 
     radius = max(1, int(round(closing_radius_mm)))
     closing = sitk.BinaryMorphologicalClosingImageFilter()
@@ -121,7 +120,10 @@ def preprocess(
             if hasattr(corrector, "SetNumberOfShrinkFactorsPerLevel"):
                 shrink = [int(v) for v in config.bias_field_shrink_factors] or [4, 2, 1]
                 corrector.SetNumberOfShrinkFactorsPerLevel([[f] for f in shrink])
-            corrected = corrector.Execute(result)
+            n4_input = result
+            if result.GetPixelID() not in (sitk.sitkFloat32, sitk.sitkFloat64):
+                n4_input = sitk.Cast(result, sitk.sitkFloat32)
+            corrected = corrector.Execute(n4_input)
             records.append(
                 ProcessingRecord(
                     stage="preprocessing",

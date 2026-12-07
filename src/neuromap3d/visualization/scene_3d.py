@@ -16,13 +16,12 @@ from .electrode_renderer import (
 __all__ = ["Scene3D", "VIEW_PRESETS"]
 
 
-#: Camera presets.  The coordinate system is RAS (+x right, +y anterior,
-#: +z superior), therefore "front" looks along the -y direction.
+#: The scene uses physical LPS (+x left, +y posterior, +z superior).
 VIEW_PRESETS: dict[str, dict] = {
-    "front": {"position": (0.0, 1.0, 0.0), "up": (0.0, 0.0, 1.0)},
-    "back": {"position": (0.0, -1.0, 0.0), "up": (0.0, 0.0, 1.0)},
-    "left": {"position": (-1.0, 0.0, 0.0), "up": (0.0, 0.0, 1.0)},
-    "right": {"position": (1.0, 0.0, 0.0), "up": (0.0, 0.0, 1.0)},
+    "front": {"position": (0.0, -1.0, 0.0), "up": (0.0, 0.0, 1.0)},
+    "back": {"position": (0.0, 1.0, 0.0), "up": (0.0, 0.0, 1.0)},
+    "left": {"position": (1.0, 0.0, 0.0), "up": (0.0, 0.0, 1.0)},
+    "right": {"position": (-1.0, 0.0, 0.0), "up": (0.0, 0.0, 1.0)},
     "top": {"position": (0.0, 0.0, 1.0), "up": (0.0, 1.0, 0.0)},
     "bottom": {"position": (0.0, 0.0, -1.0), "up": (0.0, 1.0, 0.0)},
 }
@@ -52,6 +51,8 @@ class Scene3D:
 
         self.render_window = vtk.vtkRenderWindow()
         self.render_window.SetOffScreenRendering(1)
+        self.render_window.SetAlphaBitPlanes(1)
+        self.render_window.SetMultiSamples(0)
         self.render_window.AddRenderer(self.renderer)
         self.render_window.SetSize(800, 600)
 
@@ -66,6 +67,34 @@ class Scene3D:
         self._selected_electrode: str | None = None
         self._halo_actor: vtk.vtkActor | None = None
         self._base_view_angle = 30.0
+        self._clip_plane = vtk.vtkPlane()
+        self._clipping = False
+        self._section = vtk.vtkImageActor()
+        self._section.InterpolateOff()
+        self._section.SetVisibility(False)
+        self._section.UseBoundsOff()
+        self.renderer.AddActor(self._section)
+        marker = vtk.vtkCursor3D()
+        marker.AllOff()
+        marker.AxesOn()
+        marker.SetModelBounds(-5, 5, -5, 5, -5, 5)
+        mapper = vtk.vtkPolyDataMapper()
+        mapper.SetInputConnection(marker.GetOutputPort())
+        self._point = vtk.vtkActor()
+        self._point.SetMapper(mapper)
+        self._point.GetProperty().SetColor(0.38, 0.85, 0.90)
+        self._point.GetProperty().SetLineWidth(2)
+        self._point.SetVisibility(False)
+        self._point.PickableOff()
+        self._point.UseBoundsOff()
+        self.render_window.SetNumberOfLayers(2)
+        self._marker_renderer = vtk.vtkRenderer()
+        self._marker_renderer.SetLayer(1)
+        self._marker_renderer.SetInteractive(False)
+        self._marker_renderer.SetActiveCamera(self.renderer.GetActiveCamera())
+        self._marker_renderer.AddActor(self._point)
+        self.render_window.AddRenderer(self._marker_renderer)
+        self._selected_structure = None
 
     # -- rendering -------------------------------------------------------
     def set_viewport_size(self, width: int, height: int) -> None:
@@ -86,6 +115,7 @@ class Scene3D:
         grabber.SetInput(self.render_window)
         grabber.SetInputBufferTypeToRGBA()
         grabber.ReadFrontBufferOff()
+        grabber.ShouldRerenderOff()
         grabber.Update()
 
         image = grabber.GetOutput()
@@ -126,6 +156,8 @@ class Scene3D:
 
         mapper = vtk.vtkPolyDataMapper()
         mapper.SetInputData(surface.to_vtk())
+        if self._clipping:
+            mapper.AddClippingPlane(self._clip_plane)
         mapper.ScalarVisibilityOff()
 
         actor = vtk.vtkActor()
@@ -140,6 +172,7 @@ class Scene3D:
         self.structure_surfaces[key] = surface
         self.renderer.AddActor(actor)
         actor.SetVisibility(bool(visible))
+        self._highlight_surface(key)
         self.renderer.ResetCameraClippingRange()
         return actor
 
@@ -147,6 +180,7 @@ class Scene3D:
         actor = self.structure_actors.get(key)
         if actor is not None:
             actor.SetVisibility(bool(visible))
+            self.renderer.ResetCameraClippingRange()
 
     def set_surface_opacity(self, key: str, opacity: float) -> None:
         actor = self.structure_actors.get(key)
@@ -167,6 +201,50 @@ class Scene3D:
     def clear_structures(self) -> None:
         for key in list(self.structure_actors):
             self.remove_surface(key)
+
+    def _highlight_surface(self, key) -> None:
+        actor = self.structure_actors.get(key)
+        if actor is not None:
+            selected = key == self._selected_structure
+            prop = actor.GetProperty()
+            prop.SetAmbient(0.45 if selected else 0.0)
+            prop.SetEdgeVisibility(selected)
+            prop.SetEdgeColor(0.38, 0.85, 0.90)
+
+    def select_structure(self, key: str | None) -> None:
+        previous = self._selected_structure
+        self._selected_structure = key
+        self._highlight_surface(previous)
+        self._highlight_surface(key)
+
+    def set_clip(self, normal=None, origin=None, section=None) -> None:
+        enabled = normal is not None
+        if enabled:
+            self._clip_plane.SetNormal(*normal)
+            self._clip_plane.SetOrigin(*origin)
+        if self._clipping != enabled:
+            for actor in self.structure_actors.values():
+                mapper = actor.GetMapper()
+                if enabled:
+                    mapper.AddClippingPlane(self._clip_plane)
+                else:
+                    mapper.RemoveClippingPlane(self._clip_plane)
+        self._clipping = enabled
+        self._section.SetVisibility(section is not None)
+        self._section.SetInputData(section)
+        if section is not None:
+            self._section.SetDisplayExtent(*section.GetExtent())
+
+    def mark_point(self, point) -> None:
+        self._point.SetVisibility(point is not None)
+        if point is not None:
+            self._point.SetPosition(*point)
+
+    def focus_structure(self, key: str) -> None:
+        actor = self.structure_actors.get(key)
+        if actor is not None:
+            self.renderer.ResetCamera(actor.GetBounds())
+            self.renderer.ResetCameraClippingRange()
 
     # -- electrodes ------------------------------------------------------
     def add_electrode(
@@ -343,11 +421,12 @@ class Scene3D:
             bounds = self.renderer.ComputeVisibleBounds()
         if not bounds or len(bounds) != 6:
             return np.zeros(3), np.zeros(3)
-        return np.asarray(bounds[0:3], dtype=float), np.asarray(bounds[3:6], dtype=float)
+        return np.asarray(bounds[::2], dtype=float), np.asarray(bounds[1::2], dtype=float)
 
     def reset_camera(self) -> None:
-        self.renderer.ResetCamera()
         camera = self.renderer.GetActiveCamera()
+        camera.SetViewAngle(30.0)
+        self.renderer.ResetCamera()
         self._base_view_angle = float(camera.GetViewAngle()) or 30.0
 
     def zoom_factor(self) -> float:
@@ -397,6 +476,8 @@ class Scene3D:
         picker = vtk.vtkPropPicker()
         picker.Pick(x, y, 0, self.renderer)
         actor = picker.GetActor()
+        if picker.GetViewProp() is self._section:
+            return "section", ""
         if actor is None:
             return None
         for name, candidate in self.electrode_actors.items():
@@ -405,6 +486,19 @@ class Scene3D:
         for key, candidate in self.structure_actors.items():
             if candidate is actor:
                 return "structure", key
+        return None
+
+    def pick_anatomy(self, x, y, key=None):
+        picker = vtk.vtkCellPicker()
+        picker.SetTolerance(0.002)
+        picker.PickClippingPlanesOff()
+        picker.PickFromListOn()
+        actor = self.structure_actors.get(key) if key else self._section
+        if actor is None:
+            return None
+        picker.AddPickList(actor)
+        if picker.Pick(x, y, 0, self.renderer):
+            return np.asarray(picker.GetPickPosition(), dtype=float)
         return None
 
     def world_position(self, x: int, y: int, z: float = 0.0) -> np.ndarray:

@@ -15,7 +15,7 @@ import numpy as np
 import SimpleITK as sitk
 
 from ..core.configuration import ProcessingConfig
-from ..core.project import SeriesInfo
+from ..core.project import SeriesInfo, StudyInfo
 from ..segmentation.segmentation_manager import SegmentationManager
 from ..reconstruction.brain_model import build_structure_surface
 from ..reconstruction.head_model import build_head_surface
@@ -136,6 +136,9 @@ def run_segmentation(
     output_dir: str,
     config: dict | None = None,
     progress=None,
+    *,
+    study: StudyInfo | None = None,
+    source_path: str | None = None,
 ) -> dict:
     """Segment the anatomical structures of a preprocessed volume.
 
@@ -148,6 +151,19 @@ def run_segmentation(
     output.mkdir(parents=True, exist_ok=True)
     settings = ProcessingConfig.from_dict(config or {})
 
+    from ..segmentation.combined import COMBINED_MODE, run_combined
+    if settings.skull_mode == COMBINED_MODE:
+        from ..segmentation.charm import CharmError
+        from ..segmentation.freesurfer import FreeSurferError
+        from ..segmentation.segmentation_manager import _mri_contrast
+
+        try:
+            if study is not None and _mri_contrast(study) == "other":
+                raise CharmError("Для FreeSurfer + CHARM выберите T1-взвешенное МРТ.")
+            return run_combined(Path(source_path or input_path).resolve(), output, settings, progress)
+        except (CharmError, FreeSurferError) as exc:
+            return {"error": str(exc), "algorithm": COMBINED_MODE}
+
     image = sitk.ReadImage(str(input_path))
 
     class _Project:
@@ -157,7 +173,7 @@ def run_segmentation(
             self.structures = []
             self.warnings = []
             self.settings = {}
-            self.study = type("Study", (), {"study_description": ""})()
+            self.study = study if study is not None else StudyInfo()
             self._volume_payloads = {}
             self._mesh_payloads = {}
 
@@ -171,16 +187,34 @@ def run_segmentation(
             self._mesh_payloads[key] = str(path)
 
     project = _Project()
-    manager = SegmentationManager(project, image, settings, cache_dir=output)
+    manager = SegmentationManager(
+        project, image, settings, cache_dir=output, source_path=source_path
+    )
 
+    from ..segmentation.charm import CharmError
     from ..segmentation.synthstrip import (
         SynthStripError,
         SynthStripUnavailableError,
         detect_synthstrip,
     )
+    from ..segmentation.synthseg import (
+        SynthSegError,
+        SynthSegUnavailableError,
+        detect_synthseg,
+    )
 
     try:
         outcome = manager.run_all(progress=_progress_adapter(progress))
+    except CharmError as exc:
+        message = str(exc)
+        return {
+            "error": message,
+            "available_skull_modes": ["automatic"],
+            "confidences": {},
+            "warnings": [message],
+            "structures": [],
+            "masks": {},
+        }
     except SynthStripUnavailableError as exc:
         message = str(exc)
         info = detect_synthstrip()
@@ -223,6 +257,62 @@ def run_segmentation(
                     "error": message,
                     "requires_mode_selection": False,
                     "backend": detect_synthstrip().to_dict(),
+                    "structures": [],
+                },
+                ensure_ascii=False,
+            ),
+            "utf-8",
+        )
+        return {
+            "error": message,
+            "requires_mode_selection": False,
+            "confidences": {},
+            "warnings": [message],
+            "structures": [],
+            "masks": {},
+        }
+    except SynthSegUnavailableError as exc:
+        # SynthSeg is selected for the brain regions but is not installed.
+        # The absence is reported and the geometric fallback is offered; it is
+        # never substituted silently.
+        message = str(exc)
+        report = _progress_adapter(progress)
+        if report is not None:
+            report(1.0, message)
+        (output / "segmentation.json").write_text(
+            json.dumps(
+                {
+                    "error": message,
+                    "requires_mode_selection": True,
+                    "available_regions_modes": ["geometric"],
+                    "backend": detect_synthseg().to_dict(),
+                    "structures": [],
+                },
+                ensure_ascii=False,
+            ),
+            "utf-8",
+        )
+        return {
+            "error": message,
+            "requires_mode_selection": True,
+            "available_regions_modes": ["geometric"],
+            "backend": detect_synthseg().to_dict(),
+            "confidences": {},
+            "warnings": [message],
+            "structures": [],
+            "masks": {},
+        }
+    except SynthSegError as exc:
+        message = str(exc)
+        report = _progress_adapter(progress)
+        if report is not None:
+            report(1.0, message)
+        (output / "segmentation.json").write_text(
+            json.dumps(
+                {
+                    "error": message,
+                    "requires_mode_selection": False,
+                    "backend": detect_synthseg().to_dict(),
                     "structures": [],
                 },
                 ensure_ascii=False,
@@ -332,6 +422,15 @@ def run_reconstruction(
         ("dura", "structure"),
         ("arachnoid", "structure"),
         ("pia", "structure"),
+        ("ventricles", "structure"),
+        ("thalamus", "structure"),
+        ("caudate", "structure"),
+        ("putamen", "structure"),
+        ("pallidum", "structure"),
+        ("hippocampus", "structure"),
+        ("amygdala", "structure"),
+        ("accumbens", "structure"),
+        ("ventral_dc", "structure"),
     ]
 
     total = len(structures)

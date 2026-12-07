@@ -21,6 +21,7 @@ another one.
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -29,8 +30,9 @@ import numpy as np
 import SimpleITK as sitk
 
 from ..core.configuration import ProcessingConfig
-from ..core.project import Project, Structure, StructureKind
+from ..core.project import Project, Structure, StructureKind, StudyInfo
 from . import brain as brain_module
+from . import charm
 from . import meninges as meninges_module
 from . import skin as skin_module
 from . import skull as skull_module
@@ -40,6 +42,36 @@ from .neck import NeckAnalysis, analyze_head_neck, analyze_skull_base, apply_cut
 from .qc import SegmentationQCReport, build_qc_report
 from .synthstrip import SynthStripUnavailableError, detect_synthstrip
 
+
+def _mri_contrast(study: StudyInfo) -> str | None:
+    """Identify the active contrast from explicit series metadata when possible."""
+    series = next(
+        (item for item in getattr(study, "series", ()) if item.uid == study.active_series_uid),
+        None,
+    )
+    labels = [study.study_description]
+    if series is not None:
+        if series.modality and series.modality.upper() not in {"MR", "MRI"}:
+            return "other"
+        labels[:0] = [
+            series.weighting,
+            series.description,
+            series.sequence,
+            Path(series.source_path).name,
+        ]
+    for label in labels:
+        contrasts = re.findall(
+            r"(?<![A-Z0-9])(?:T[12](?:W(?:EIGHTED)?)?|FLAIR|MP-?RAGE)(?![A-Z0-9])",
+            label.upper(),
+        )
+        if contrasts:
+            return "T1" if all(c.startswith(("T1", "MP")) for c in contrasts) else "other"
+    return None
+
+
+def _skull_method(study: StudyInfo) -> str:
+    return "dark_band" if _mri_contrast(study) == "T1" else "shell"
+
 __all__ = ["SegmentationManager", "SegmentationOutcome"]
 
 Progress = Callable[[float, str], None] | None
@@ -48,6 +80,7 @@ Progress = Callable[[float, str], None] | None
 DEFAULT_APPEARANCE: dict[StructureKind, tuple[tuple[float, float, float], float]] = {
     StructureKind.SKIN: ((0.85, 0.72, 0.62), 0.25),
     StructureKind.SKULL: ((0.92, 0.90, 0.80), 0.35),
+    StructureKind.BRAIN: ((0.72, 0.55, 0.62), 0.35),
     StructureKind.DURA: ((0.85, 0.55, 0.55), 0.45),
     StructureKind.ARACHNOID: ((0.80, 0.80, 0.95), 0.40),
     StructureKind.PIA: ((0.95, 0.75, 0.85), 0.35),
@@ -60,6 +93,14 @@ DEFAULT_APPEARANCE: dict[StructureKind, tuple[tuple[float, float, float], float]
     StructureKind.SPINAL_CORD: ((0.75, 0.55, 0.45), 1.0),
     StructureKind.VENTRICLES: ((0.45, 0.70, 0.90), 1.0),
     StructureKind.CSF: ((0.60, 0.80, 0.90), 0.60),
+    StructureKind.THALAMUS: ((0.85, 0.55, 0.70), 1.0),
+    StructureKind.CAUDATE: ((0.90, 0.62, 0.45), 1.0),
+    StructureKind.PUTAMEN: ((0.88, 0.50, 0.55), 1.0),
+    StructureKind.PALLIDUM: ((0.72, 0.82, 0.55), 1.0),
+    StructureKind.HIPPOCAMPUS: ((0.55, 0.78, 0.90), 1.0),
+    StructureKind.AMYGDALA: ((0.92, 0.70, 0.42), 1.0),
+    StructureKind.ACCUMBENS: ((0.78, 0.60, 0.90), 1.0),
+    StructureKind.VENTRAL_DC: ((0.66, 0.70, 0.85), 1.0),
 }
 
 
@@ -108,10 +149,13 @@ class SegmentationManager:
         image: sitk.Image,
         config: ProcessingConfig | None = None,
         cache_dir: str | Path | None = None,
+        *,
+        source_path: str | Path | None = None,
     ) -> None:
         self.project = project
         self.image = image
         self.config = config or ProcessingConfig()
+        self.source_path = source_path
         self.cache_dir = Path(cache_dir) if cache_dir else None
         if self.cache_dir is None:
             from ..core.project_manager import project_cache_dir
@@ -129,6 +173,7 @@ class SegmentationManager:
         self.parameters: dict = {}
         self.transition = None
         self._brain_transition = None
+        self._meninges_result: meninges_module.MeningesResult | None = None
 
     # -- cache -----------------------------------------------------------
     def _mask_path(self, key: str) -> Path:
@@ -224,6 +269,12 @@ class SegmentationManager:
             return int(configured) * 1024 * 1024
         return default_memory_budget()
 
+    def _uses_synthseg(self) -> bool:
+        return (
+            self.config.brain_extraction_mode == brain_module.MODE_AUTOMATIC
+            and self.config.brain_regions_mode == "synthseg"
+        )
+
     def segment_brain(self, force: bool = False) -> brain_module.BrainResult:
         """Segment the brain, its hemispheres and the deep structures.
 
@@ -234,7 +285,8 @@ class SegmentationManager:
             installed.  The error is not caught here: the application has to
             report it and offer the legacy mode.
         """
-        cached = None if force else self.load_cached("brain")
+        needs_synthseg = self._uses_synthseg() and self.algorithm != "synthstrip+synthseg"
+        cached = None if force or needs_synthseg else self.load_cached("brain")
         if cached is not None:
             left = self.load_cached("brain_left")
             right = self.load_cached("brain_right")
@@ -281,6 +333,7 @@ class SegmentationManager:
                 threads=self.config.synthstrip_threads,
                 memory_budget_bytes=self._memory_budget_bytes(),
                 conform_voxsize_mm=self.config.synthstrip_conform_mm,
+                regions_backend=self.config.brain_regions_mode,
             )
         else:
             result = brain_module.segment_brain(
@@ -290,6 +343,7 @@ class SegmentationManager:
                 neck_confidence_threshold=self.config.neck_confidence_threshold,
             )
 
+        self._meninges_result = None
         self.warnings.extend(result.warnings)
         self.confidences["brain"] = result.confidence
         self.algorithm = result.method
@@ -355,35 +409,127 @@ class SegmentationManager:
             result.confidence * 0.6,
             status=result.structure_status.get("spinal_cord", "unavailable"),
         )
+
+        # SynthSeg supplies the fluid, ventricles and deep structures.
+        for key, structure in result.structures.items():
+            if key == "csf":
+                self._save_csf(
+                    structure.mask,
+                    structure.confidence,
+                    structure.status.value,
+                    structure.notes,
+                )
+                if structure.mask is None:
+                    self.warnings.append("SynthSeg не выделил спинномозговую жидкость")
+                continue
+            if structure.mask is None:
+                continue
+            self.save_mask(key, structure.mask)
+            self._register(
+                StructureKind(key),
+                key,
+                structure.confidence,
+                status=structure.status.value,
+            )
         return result
 
-    def segment_skull(self, force: bool = False) -> skull_module.SkullResult:
+    def _save_csf(
+        self, mask: sitk.Image | None, confidence: float, status: str, notes: str
+    ) -> None:
+        if mask is None:
+            self._mask_path("csf").unlink(missing_ok=True)
+            self.project._volume_payloads.pop("csf", None)
+        else:
+            self.save_mask("csf", mask)
+        (self.cache_dir / "meshes" / "csf.npz").unlink(missing_ok=True)
+        self.project._mesh_payloads.pop("csf", None)
+        self.confidences["csf"] = confidence
+        self.structure_status["csf"] = status
+        structure = self._register(StructureKind.CSF, "csf", confidence, notes, status)
+        if mask is None:
+            structure.mask_key = None
+
+    def _run_charm(
+        self, progress: Callable[[str], None] | None = None, *, return_labels: bool = False
+    ) -> sitk.Image:
+        if _mri_contrast(self.project.study) == "other":
+            raise charm.CharmError("Для режима CHARM выберите T1-взвешенное МРТ.")
+        return charm.run_charm(
+            self.source_path, self.image, progress=progress,
+            on_warning=self.warnings.append, return_labels=return_labels,
+        )
+
+    def _segment_charm_head(self, progress: Callable[[str], None]) -> None:
+        labels = self._run_charm(progress, return_labels=True)
+        masks = charm.head_masks_from_labels(labels)
+        masks[charm.TISSUE_MAP_KEY] = labels
+        self.algorithm = "charm"
+        self.parameters["skull_method"] = "charm"
+        self.warnings.append(
+            "Костная ткань CHARM может включать челюсть и шейные позвонки. "
+            "Проверьте основание черепа на срезах."
+        )
+        for key, mask in masks.items():
+            self.save_mask(key, mask)
+        # Reconstruction scans the cache for masks. Remove residues from a
+        # previous segmentation after the replacement masks are available.
+        for path in (self.cache_dir / "masks").glob("*.nii.gz"):
+            if path.name.removesuffix(".nii.gz") not in masks:
+                path.unlink()
+        for kind in (
+            StructureKind.SKIN, StructureKind.SKULL, StructureKind.BRAIN, StructureKind.GRAY_MATTER,
+            StructureKind.WHITE_MATTER, StructureKind.CSF,
+        ):
+            status = StructureStatus.ESTIMATED if kind == StructureKind.SKULL else StructureStatus.ACTUAL
+            self.structure_status[kind.value] = status.value
+            structure = self._register(
+                kind, kind.value, None, "Маска по карте тканей SimNIBS CHARM", status.value
+            )
+            if kind == StructureKind.BRAIN:
+                structure.visible = False
+
+    def segment_skull(
+        self, force: bool = False, *, charm_mask: sitk.Image | None = None
+    ) -> skull_module.SkullResult:
         """Approximate the skull.
 
         The lower boundary of the skull is determined by an own analysis of
         the base of the skull; it never inherits the plane of the cut of the
         neck.
         """
-        cached = None if force else self.load_cached("skull")
+        use_charm = self.config.skull_mode == "charm"
+        cached = None if force or use_charm else self.load_cached("skull")
         if cached is not None:
             return skull_module.SkullResult(
                 mask=cached,
                 confidence=self.confidences.get("skull", 0.4),
                 method="cached",
             )
-        head_mask = self.load_cached("head_mask") or self.segment_skin()
-        brain = self.load_cached("brain")
-        if brain is None:
-            brain = self.segment_brain().brain_mask
-
-        # -- the Skull Base Cut -----------------------------------------
-        base = analyze_skull_base(brain, self.image)
-        self.skull_base = base
-
-        method = "dark_band" if "T1" in self.project.study.study_description.upper() else "shell"
-        result = skull_module.segment_skull(
-            self.image, head_mask, brain, method=method, skull_base=base
-        )
+        if use_charm:
+            mask = charm_mask if charm_mask is not None else self._run_charm()
+            self.skull_base = None
+            result = skull_module.SkullResult(
+                mask=mask,
+                confidence=0.6,
+                method="charm",
+                notes="Костная ткань по сегментации SimNIBS CHARM",
+                warnings=[
+                    "Маска кости CHARM может включать челюсть и шейные позвонки. "
+                    "Проверьте основание черепа на срезах."
+                ],
+            )
+        else:
+            head_mask = self.load_cached("head_mask") or self.segment_skin()
+            brain = self.load_cached("brain")
+            if brain is None:
+                brain = self.segment_brain().brain_mask
+            base = analyze_skull_base(brain, self.image)
+            self.skull_base = base
+            result = skull_module.segment_skull(
+                self.image, head_mask, brain, method=_skull_method(self.project.study),
+                skull_base=base,
+            )
+        self.parameters["skull_method"] = result.method
         self.warnings.extend(result.warnings)
         self.confidences["skull"] = result.confidence
         self.structure_status["skull"] = StructureStatus.ESTIMATED.value
@@ -399,17 +545,13 @@ class SegmentationManager:
 
     def segment_meninges(self, force: bool = False) -> meninges_module.MeningesResult:
         """Reconstruct the cerebrospinal fluid and the meningeal layers."""
-        cached = None if force else self.load_cached("pia")
-        if cached is not None:
-            return meninges_module.MeningesResult(
-                dura=self.load_cached("dura"),
-                arachnoid=self.load_cached("arachnoid"),
-                pia=cached,
-                csf=self.load_cached("csf"),
-                confidence=self.confidences.get("meninges", 0.3),
-                separable=False,
-            )
-        brain = self.load_cached("brain")
+        uses_synthseg = self._uses_synthseg()
+        if uses_synthseg != (self.algorithm == "synthstrip+synthseg"):
+            brain = self.segment_brain(force=True).brain_mask
+        else:
+            brain = self.load_cached("brain")
+        if not force and self._meninges_result is not None:
+            return self._meninges_result
         if brain is None:
             brain = self.segment_brain().brain_mask
         skull = self.load_cached("skull")
@@ -418,6 +560,7 @@ class SegmentationManager:
             brain,
             skull,
             head_mask=self.load_cached("head_mask"),
+            include_csf=not uses_synthseg,
         )
         self.warnings.extend(result.warnings)
         self.confidences["meninges"] = result.confidence
@@ -426,7 +569,6 @@ class SegmentationManager:
             ("dura", result.dura),
             ("arachnoid", result.arachnoid),
             ("pia", result.pia),
-            ("csf", result.csf),
         ):
             if mask is not None:
                 self.save_mask(key, mask)
@@ -451,13 +593,18 @@ class SegmentationManager:
             notes="Расчётный анатомический слой",
             status=result.layer_status.get("pia", "estimated"),
         )
-        self._register(
-            StructureKind.CSF,
-            "csf",
-            result.layer_confidence.get("csf", 0.4),
-            notes=result.notes,
-            status=result.layer_status.get("csf", "estimated"),
-        )
+        if uses_synthseg:
+            result.csf = self.load_cached("csf")
+            result.layer_status["csf"] = self.structure_status["csf"]
+            result.layer_confidence["csf"] = self.confidences["csf"]
+        else:
+            self._save_csf(
+                result.csf,
+                result.layer_confidence.get("csf", 0.0),
+                result.layer_status.get("csf", StructureStatus.UNAVAILABLE.value),
+                result.notes,
+            )
+        self._meninges_result = result
         return result
 
     # -- the control of the masks ---------------------------------------
@@ -479,6 +626,8 @@ class SegmentationManager:
             "pia",
         ]
         masks: dict[str, sitk.Image | None] = {}
+        if self.algorithm == "charm":
+            keys = ["skin", "skull", "brain", "gray_matter", "white_matter", "csf"]
         for key in keys:
             masks[key] = self.load_cached(key)
 
@@ -513,17 +662,11 @@ class SegmentationManager:
             if progress is not None:
                 progress(fraction, message)
 
-        _step(0.05, "Сегментация: кожа и внешняя поверхность головы…")
-        self.segment_skin()
-
-        _step(0.35, "Сегментация: головной мозг…")
-        brain = self.segment_brain()
-
-        _step(0.65, "Сегментация: череп…")
-        self.segment_skull()
-
-        _step(0.85, "Сегментация: мозговые оболочки…")
-        self.segment_meninges()
+        if self.config.skull_mode == charm.WHOLE_HEAD_MODE:
+            _step(0.02, "Запуск SimNIBS CHARM…")
+            self._segment_charm_head(lambda message: _step(0.02, message))
+        else:
+            self._segment_standard_head(_step)
 
         _step(0.95, "Контроль качества масок…")
         _validations, report = self.validate()
@@ -534,12 +677,8 @@ class SegmentationManager:
         _step(1.0, "Сегментация завершена")
         masks = {
             key: mask
-            for key, mask in (
-                ("skin", self.load_cached("skin")),
-                ("brain", brain.brain_mask),
-                ("skull", self.load_cached("skull")),
-            )
-            if mask is not None
+            for key in ("skin", "brain", "skull")
+            if (mask := self.load_cached(key)) is not None
         }
         self.project.warnings.extend(self.warnings)
         return SegmentationOutcome(
@@ -554,6 +693,25 @@ class SegmentationManager:
             backend_version=self.backend_version,
             parameters=dict(self.parameters),
         )
+
+    def _segment_standard_head(self, progress: Callable[[float, str], None]) -> None:
+        charm_mask = None
+        if self.config.skull_mode == "charm":
+            progress(0.02, "Запуск SimNIBS CHARM…")
+            charm_mask = self._run_charm(lambda message: progress(0.02, message))
+
+        progress(0.05, "Сегментация: кожа и внешняя поверхность головы…")
+        previous_charm = self._mask_path(charm.TISSUE_MAP_KEY).exists()
+        self.segment_skin(force=previous_charm)
+        progress(0.35, "Сегментация: головной мозг…")
+        self.segment_brain(force=True)
+        progress(0.65, "Сегментация: череп…")
+        self.segment_skull(force=True, charm_mask=charm_mask)
+        progress(0.85, "Сегментация: мозговые оболочки…")
+        self.segment_meninges()
+        if previous_charm:
+            self._mask_path(charm.TISSUE_MAP_KEY).unlink(missing_ok=True)
+            self._mask_path("scalp").unlink(missing_ok=True)
 
     # -- the report ------------------------------------------------------
     def _cut_report(self, analysis, mask, image) -> dict | None:
@@ -594,13 +752,13 @@ class SegmentationManager:
         """Store the metadata of the segmentation in the project."""
         from .synthstrip import detect_synthstrip
 
-        info = detect_synthstrip()
+        whole_charm = self.algorithm == "charm"
         self.project.settings["segmentation"] = {
             "algorithm": self.algorithm,
             "backend_version": self.backend_version,
-            "backend": info.to_dict(),
+            "backend": {"name": "SimNIBS CHARM"} if whole_charm else detect_synthstrip().to_dict(),
             "parameters": dict(self.parameters),
-            "extraction_mode": self.config.brain_extraction_mode,
+            "extraction_mode": charm.WHOLE_HEAD_MODE if whole_charm else self.config.brain_extraction_mode,
             "confidence": self.confidences.get("brain", 0.0),
             "confidences": dict(self.confidences),
             "structure_status": dict(self.structure_status),

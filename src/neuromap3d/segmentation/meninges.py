@@ -66,6 +66,8 @@ def segment_meninges(
     head_mask: sitk.Image | None = None,
     resolution_mm: float = 1.2,
     subarachnoid_mm: float = 4.0,
+    *,
+    include_csf: bool = True,
 ) -> MeningesResult:
     """Reconstruct the cerebrospinal fluid and the three meningeal layers.
 
@@ -82,9 +84,9 @@ def segment_meninges(
     resolution_mm:
         The spatial resolution up to which the individual layers could be
         separated on the image data.
+    include_csf:
+        Segment fluid by intensity when no external backend supplies it.
     """
-    from ..mri.thresholds import otsu_threshold_image
-
     warnings: list[str] = []
     spacing = image.GetSpacing()
     mean_spacing = float(np.mean(spacing))
@@ -104,9 +106,6 @@ def segment_meninges(
     # The subarachnoid space lies between the brain surface and the inner
     # surface of the skull.  It is the part of the gap between the brain and
     # the outer surface of the head that is not occupied by the bone.
-    brain_array = sitk.GetArrayViewFromImage(brain_mask) > 0
-    array = sitk.GetArrayViewFromImage(image).astype(float)
-
     if head_mask is not None:
         gap = (sitk.GetArrayViewFromImage(head_mask) > 0) & ~brain_array
     elif skull_mask is not None:
@@ -138,34 +137,35 @@ def segment_meninges(
             notes="Субарахноидальное пространство не найдено",
         )
 
-    # -- the actual fluid, segmented from the image -----------------------
-    csf_cut = otsu_threshold_image(image, mask=space)
-    fluid = space & (array <= csf_cut)
-    fluid_voxels = int(fluid.sum())
-
     separable = mean_spacing <= resolution_mm * 1.2
-    if fluid_voxels >= 0.15 * space_voxels:
-        csf_status = StructureStatus.ACTUAL
-        csf_confidence = 0.6 if separable else 0.45
-        csf_array = fluid
-        csf_note = "Ликвор выделен по интенсивности на исходном МРТ"
-    else:
-        # The data does not show the fluid: the whole space is used as an
-        # estimate, and this is stated explicitly.
-        csf_status = StructureStatus.ESTIMATED
-        csf_confidence = 0.25
-        csf_array = space
-        csf_note = (
-            "Ликвор не различим на исходном МРТ - субарахноидальное пространство "
-            "оценено геометрически"
-        )
-        warnings.append(
-            "Спинномозговая жидкость не различима на исходном МРТ - показана как "
-            "расчётная структура с низкой достоверностью"
-        )
+    csf = None
+    csf_note = ""
+    layer_confidence = {"pia": 0.35, "arachnoid": 0.25, "dura": 0.3}
+    layer_status = dict.fromkeys(layer_confidence, StructureStatus.ESTIMATED.value)
+    if include_csf:
+        from ..mri.thresholds import otsu_threshold_image
 
-    csf = sitk.GetImageFromArray(csf_array.astype(np.uint8))
-    csf.CopyInformation(image)
+        csf_cut = otsu_threshold_image(image, mask=space)
+        array = sitk.GetArrayViewFromImage(image).astype(float)
+        fluid = space & (array <= csf_cut)
+        if int(fluid.sum()) >= 0.15 * space_voxels:
+            layer_status["csf"] = StructureStatus.ACTUAL.value
+            layer_confidence["csf"] = 0.6 if separable else 0.45
+            csf_note = "Ликвор выделен по интенсивности на исходном МРТ"
+        else:
+            fluid = space
+            layer_status["csf"] = StructureStatus.ESTIMATED.value
+            layer_confidence["csf"] = 0.25
+            csf_note = (
+                "Ликвор не различим на исходном МРТ - субарахноидальное пространство "
+                "оценено геометрически"
+            )
+            warnings.append(
+                "Спинномозговая жидкость не различима на исходном МРТ - показана как "
+                "расчётная структура с низкой достоверностью"
+            )
+        csf = sitk.GetImageFromArray(fluid.astype(np.uint8))
+        csf.CopyInformation(image)
 
     # -- the meningeal layers inside the intracranial space ---------------
     pia_array, arachnoid_array, dura_array = _place_layers(
@@ -179,25 +179,12 @@ def segment_meninges(
     dura = sitk.GetImageFromArray(dura_array.astype(np.uint8))
     dura.CopyInformation(image)
 
-    layer_confidence = {
-        "csf": csf_confidence,
-        "pia": 0.35,
-        "arachnoid": 0.25,
-        "dura": 0.3,
-    }
     if not separable:
         layer_confidence = {key: value * 0.7 for key, value in layer_confidence.items()}
         warnings.append(
             "Отдельные оболочки не могут быть надёжно определены - показаны "
             "расчётные анатомические слои с низкой достоверностью"
         )
-
-    layer_status = {
-        "csf": csf_status.value,
-        "pia": StructureStatus.ESTIMATED.value,
-        "arachnoid": StructureStatus.ESTIMATED.value,
-        "dura": StructureStatus.ESTIMATED.value,
-    }
 
     # A layer that could not be built is reported as unavailable instead of
     # being delivered as an empty structure.

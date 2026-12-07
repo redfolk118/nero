@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
-from functools import partial
 from pathlib import Path
 
 import numpy as np
-from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtCore import QObject, QPoint, QRunnable, Qt, QThread, QThreadPool, QTimer, Signal, Slot
 from PySide6.QtGui import QAction, QKeySequence
 from PySide6.QtWidgets import (
+    QApplication,
     QCheckBox,
     QComboBox,
     QDockWidget,
@@ -17,17 +17,22 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QMainWindow,
+    QMenu,
     QMessageBox,
-    QPushButton,
+    QScrollArea,
+    QSizePolicy,
     QSlider,
     QStatusBar,
+    QSplitter,
+    QStyle,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from ...core.configuration import AppConfig
-from ...core.project import Project, Structure
+from ...core.project import Project, Structure, StructureKind
 from ...core.project_manager import (
     create_project,
     open_project,
@@ -49,43 +54,49 @@ from ...editing.history import History
 from ...editing.landmark_editor import LandmarkEditor
 from ...export.project_export import export_project
 from ...mri.pipeline import load_surface_npz
-from ...visualization.anatomical_layers import LAYER_PRESETS, VIEW_MODES, ViewMode, apply_view_mode
+from ...segmentation.combined import COMBINED_MODE, FULL_HEAD_MODES
+from ...segmentation.backend_process import log_tail
+from ...visualization.anatomy import (
+    add_charm_tissues, group_path, hemisphere, load_surface, measure_volume, native_volume_source,
+    prepare_mri, source_name, structure_label_values, volume_paths,
+)
+from ...visualization.scene_3d import VIEW_PRESETS
+from ...visualization.slicing import PLANE_AXES, PLANE_NORMALS
 from ..dialogs.export_dialog import ExportDialog
 from ..dialogs.import_dialog import ImportDialog
 from ..dialogs.landmark_dialog import LandmarkDialog
 from ..dialogs.settings_dialog import SettingsDialog
 from ..widgets.anatomy_panel import AnatomyPanel
+from ..widgets.mri_view import MRIView, PLANE_NAMES
 from ..widgets.study_panel import StudyPanel
 from ..widgets.viewer import ViewerWidget
 
 __all__ = ["MainWindow"]
 
 
-def _apply_view_preset(button, _checked: bool = False) -> None:
-    """Show the camera preset stored on the pressed button.
-
-    The function is defined at module level on purpose: a lambda that closes
-    over the main window would keep the window alive through a reference
-    cycle that the garbage collector cannot break.  The button is bound with
-    ``functools.partial`` because the ``clicked`` signal passes the check
-    state and not the sender.
-    """
-    preset = button.property("viewPreset")
-    window = button.window()
-    if window is not None and preset:
-        window.viewer.set_view(str(preset))
+class _DisplaySignal(QObject):
+    finished = Signal(object)
 
 
-def _move_slice(slider, value: int) -> None:
-    """Move the slice of the plane stored on the slider.
+class _DisplayJob(QRunnable):
+    """Prepare display data off the GUI thread. VTK actors stay on the GUI thread."""
 
-    The slider is bound with ``functools.partial``: the ``valueChanged``
-    signal passes the new value only.
-    """
-    plane = slider.property("slicePlane")
-    window = slider.window()
-    if window is not None and plane:
-        window._on_slice_moved(str(plane), value)
+    def __init__(self, generation, kind, key, func, args):
+        super().__init__()
+        self.signal = _DisplaySignal()
+        self.generation = generation
+        self.kind = kind
+        self.key = key
+        self.func = func
+        self.args = args
+
+    def run(self):
+        try:
+            result = self.func(*self.args)
+        except Exception as error:  # noqa: BLE001 - delivered to the main window
+            self.signal.finished.emit((self.generation, self.kind, self.key, None, str(error)))
+        else:
+            self.signal.finished.emit((self.generation, self.kind, self.key, result, None))
 
 
 class _Worker(QThread):
@@ -109,11 +120,15 @@ class _Worker(QThread):
         if self._cancel_requested:
             # The cancel request arrived before the worker process existed.
             self._task.cancel()
-        state = self._task.poll()
-        while state.status == "running":
-            self.progress.emit(state.progress, state.message)
-            self.msleep(80)
+        next_message = 0
+        while True:
             state = self._task.poll()
+            for value, message in self._task.messages[next_message:]:
+                self.progress.emit(value, message)
+            next_message = len(self._task.messages)
+            if state.status != "running":
+                break
+            self.msleep(80)
         if state.status == "done":
             self.completed.emit(state.result)
         elif state.status == "cancelled":
@@ -138,14 +153,38 @@ class MainWindow(QMainWindow):
     def __init__(self, config: AppConfig | None = None) -> None:
         super().__init__()
         self.setWindowTitle("NeuroMap 3D")
-        self.resize(1440, 900)
-
         self.config = config or AppConfig()
+
         self.project: Project | None = None
         self.surfaces: dict[str, object] = {}
         self.volumes: dict[str, object] = {}
         self._worker: _Worker | None = None
         self._shutting_down = False
+        self._show_processing_log = False
+        self._loading_project = False
+        self._display_pool = QThreadPool(self)
+        self._display_pool.setMaxThreadCount(2)
+        self._display_generation = 0
+        self._slice_revision = 0
+        self._saved_slice_positions = {}
+        self._mesh_revision = 0
+        self._measurement_revision = 0
+        self._pending_surfaces = set()
+        self._failed_surfaces = set()
+        self._display_paths = {}
+        self._volume_measurements = {}
+        self._pending_measurements = set()
+        self._display_defaults = {}
+        self._isolation = None
+        self._selection = None
+        self._focus_when_loaded = None
+        self._initial_camera = False
+        self._point = None
+        self._point_structure = None
+        self._split_sizes = [550, 450]
+        self._refresh_timer = QTimer(self)
+        self._refresh_timer.setSingleShot(True)
+        self._refresh_timer.timeout.connect(self._refresh_display)
         # (sender, signal name) of every connection made by this window.  The
         # connections are released when the window is closed: a Qt connection
         # keeps its Python slot alive, and a slot that is a bound method of the
@@ -165,6 +204,52 @@ class MainWindow(QMainWindow):
         self._create_status_bar()
         self._connect_signals()
         self._update_actions()
+        self._restore_window_geometry()
+
+    # -- window geometry ---------------------------------------------------
+    def _restore_window_geometry(self) -> None:
+        """Place and size the window so that it always fits the screen.
+
+        The size and position of the previous session are restored when they
+        are stored and still fit the available screen area; otherwise the
+        window takes a default size clamped to that area, so that the docks
+        and the status bar never fall below the edge of the screen.
+        """
+        stored = self.config.window_geometry or {}
+        position = QPoint(int(stored.get("x", 0)), int(stored.get("y", 0)))
+        has_stored_size = bool(stored.get("width") and stored.get("height"))
+        screen = QApplication.screenAt(position) if has_stored_size else None
+        screen = screen or QApplication.primaryScreen()
+        if screen is None:
+            self.resize(1440, 900)
+            return
+        title_height = self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
+        area = screen.availableGeometry().adjusted(8, title_height + 8, -8, -8)
+        minimum = self.minimumSizeHint()
+        width = min(max(int(stored.get("width") or 1440), minimum.width()), area.width())
+        height = min(max(int(stored.get("height") or 900), minimum.height()), area.height())
+
+        if has_stored_size:
+            x = position.x()
+            y = position.y()
+            # Keep the whole window on the visible part of the screen.
+            x = max(area.x(), min(x, area.x() + area.width() - width))
+            y = max(area.y(), min(y, area.y() + area.height() - height))
+        else:
+            # The first launch centres the window on the available area.
+            x = area.x() + (area.width() - width) // 2
+            y = area.y() + (area.height() - height) // 2
+        self.setGeometry(x, y, width, height)
+
+    def _save_window_geometry(self) -> None:
+        """Remember the size and position of the window for the next session."""
+        rect = self.geometry()
+        self.config.window_geometry = {
+            "x": rect.x(),
+            "y": rect.y(),
+            "width": rect.width(),
+            "height": rect.height(),
+        }
 
     # -- connection bookkeeping -------------------------------------------
     def _connect(self, sender, signal_name: str, slot) -> None:
@@ -258,153 +343,185 @@ class MainWindow(QMainWindow):
         )
         self._connect(self.review_action, "triggered", self.review_segmentation)
 
+    def _menu_button(self, text: str, menu: QMenu) -> None:
+        button = QToolButton()
+        button.setText(text)
+        button.setMenu(menu)
+        button.setPopupMode(QToolButton.InstantPopup)
+        self.toolbar.addWidget(button)
+
     def _create_toolbar(self) -> None:
-        toolbar = QToolBar("Основная панель")
-        toolbar.setObjectName("main_toolbar")
-        toolbar.addAction(self.new_action)
-        toolbar.addAction(self.open_action)
-        toolbar.addAction(self.save_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.import_action)
-        toolbar.addAction(self.export_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.undo_action)
-        toolbar.addAction(self.redo_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.landmarks_action)
-        toolbar.addAction(self.place_action)
-        toolbar.addAction(self.edit_electrode_action)
-        toolbar.addAction(self.labels_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.review_action)
-        toolbar.addSeparator()
-        toolbar.addAction(self.settings_action)
-        self.addToolBar(toolbar)
-        self.toolbar = toolbar
+        self.toolbar = QToolBar("Основная панель")
+        self.toolbar.setObjectName("main_toolbar")
+        self.toolbar.setMovable(False)
+        self.addToolBar(self.toolbar)
 
-    def _create_docks(self) -> None:
-        # -- left: study --------------------------------------------------
-        self.study_panel = StudyPanel()
-        left = QDockWidget("Данные исследования", self)
-        left.setObjectName("study_dock")
-        left.setWidget(self.study_panel)
-        left.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
-        self.addDockWidget(Qt.LeftDockWidgetArea, left)
+        file_menu = self.menuBar().addMenu("Проект")
+        for action in (self.new_action, self.open_action, self.save_action, self.save_as_action,
+                       self.import_action, self.export_action, self.quit_action):
+            file_menu.addAction(action)
+        self.toolbar.addAction(self.open_action)
+        self.toolbar.addAction(self.save_action)
 
-        # -- right: anatomy and electrodes --------------------------------
-        self.anatomy_panel = AnatomyPanel()
-        right = QDockWidget("Анатомия и электроды", self)
-        right.setObjectName("anatomy_dock")
-        right.setWidget(self.anatomy_panel)
-        self.addDockWidget(Qt.RightDockWidgetArea, right)
-
-        # -- bottom: view and tools ---------------------------------------
-        bottom_widget = QWidget()
-        layout = QVBoxLayout(bottom_widget)
-        layout.setContentsMargins(8, 4, 8, 4)
-
-        view_row = QHBoxLayout()
-        view_row.addWidget(QLabel("Вид:"))
-        for label, preset in (
-            ("Спереди", "front"),
-            ("Сзади", "back"),
-            ("Слева", "left"),
-            ("Справа", "right"),
-            ("Сверху", "top"),
-            ("Снизу", "bottom"),
-        ):
-            button = QPushButton(label)
-            button.setProperty("viewPreset", preset)
-            self._connect(button, "clicked", partial(_apply_view_preset, button))
-            view_row.addWidget(button)
-
-        self.reset_view_button = QPushButton("Сбросить вид")
-        self._connect(self.reset_view_button, "clicked", self._on_reset_view)
-        view_row.addWidget(self.reset_view_button)
-
-        view_row.addWidget(QLabel("Масштаб:"))
-        self.zoom_out_button = QPushButton("−")
-        self.zoom_out_button.setToolTip("Отдалить модель")
-        self._connect(self.zoom_out_button, "clicked", self._on_zoom_out)
-        view_row.addWidget(self.zoom_out_button)
-        self.zoom_in_button = QPushButton("+")
-        self.zoom_in_button.setToolTip("Приблизить модель")
-        self._connect(self.zoom_in_button, "clicked", self._on_zoom_in)
-        view_row.addWidget(self.zoom_in_button)
-
-        view_row.addStretch(1)
-
-        view_row.addWidget(QLabel("Система электродов:"))
-        self.system_combo = QComboBox()
-        self.system_combo.addItems(["10-20", "10-10"])
-        self.system_combo.setCurrentText(self.config.processing.electrode_system)
-        view_row.addWidget(self.system_combo)
-
-        self.layer_combo = QComboBox()
-        for preset in LAYER_PRESETS:
-            self.layer_combo.addItem(preset.label, preset.key)
-        self._connect(self.layer_combo, "currentIndexChanged", self._apply_layer_preset)
-        view_row.addWidget(self.layer_combo)
+        process = self.menuBar().addMenu("Обработка МРТ")
+        process.addAction(self.import_action)
+        process.addAction("Предобработка", self.run_preprocessing)
+        process.addAction("Сегментация структур", self.run_segmentation)
+        process.addAction("Трёхмерная реконструкция", self.run_reconstruction)
+        process.addAction(self.review_action)
+        process.addSeparator()
+        self.cancel_action = process.addAction("Отменить обработку", self.cancel_task)
+        self.cancel_action.setEnabled(False)
+        self._menu_button("Обработка", process)
+        self.processing_menu = process
+        self.toolbar.addSeparator()
 
         self.view_mode_combo = QComboBox()
-        for mode in VIEW_MODES:
-            self.view_mode_combo.addItem(mode.label, mode.value)
-        self.view_mode_combo.setToolTip(
-            "Режим просмотра: отдельные структуры, совместная модель, "
-            "наложение на МРТ или просмотр срезов"
-        )
+        self.view_mode_combo.addItem("3D", "3d")
+        self.view_mode_combo.addItem("МРТ", "mri")
+        self.view_mode_combo.addItem("Совместный просмотр", "joint")
+        self.view_mode_combo.setAccessibleName("Режим просмотра")
         self._connect(self.view_mode_combo, "currentIndexChanged", self._on_view_mode_changed)
-        view_row.addWidget(self.view_mode_combo)
-        layout.addLayout(view_row)
+        self.toolbar.addWidget(self.view_mode_combo)
+        self.clip_action = self.toolbar.addAction("Разрез")
+        self.clip_action.setCheckable(True)
+        self._connect(self.clip_action, "toggled", self._on_clip_toggled)
+        self.reset_view_action = self.toolbar.addAction("Сброс камеры")
+        self._connect(self.reset_view_action, "triggered", self._on_reset_view)
 
-        slice_row = QHBoxLayout()
-        self.slice_sliders: dict[str, QSlider] = {}
-        self.slice_checks: dict[str, QCheckBox] = {}
-        self.slice_labels: dict[str, QLabel] = {}
-        for plane, label in (
-            ("axial", "Аксиальный"),
-            ("coronal", "Корональный"),
-            ("sagittal", "Сагиттальный"),
+        self.view_menu = self.menuBar().addMenu("Вид")
+        cameras = self.view_menu.addMenu("Камера")
+        names = ("Спереди", "Сзади", "Слева", "Справа", "Сверху", "Снизу")
+        self.camera_actions = {}
+        for label, preset in zip(names, VIEW_PRESETS):
+            self.camera_actions[preset] = cameras.addAction(
+                label, lambda name=preset: self.viewer.set_view(name)
+            )
+        cameras.addSeparator()
+        cameras.addAction(self.reset_view_action)
+        cameras.addAction("Приблизить", self._on_zoom_in)
+        cameras.addAction("Отдалить", self._on_zoom_out)
+
+        edit = self.menuBar().addMenu("Правка")
+        edit.addAction(self.undo_action)
+        edit.addAction(self.redo_action)
+
+        eeg = self.menuBar().addMenu("Электроды")
+        for action in (self.landmarks_action, self.place_action, self.edit_electrode_action,
+                       self.labels_action):
+            eeg.addAction(action)
+        self.toolbar.addSeparator()
+        self.toolbar.addAction(self.settings_action)
+
+    def _create_docks(self) -> None:
+        self.study_panel = StudyPanel()
+        self.study_dock = QDockWidget("Данные исследования", self)
+        self.study_dock.setObjectName("study_dock")
+        study_scroll = QScrollArea()
+        study_scroll.setFrameShape(QScrollArea.Shape.NoFrame)
+        study_scroll.setWidgetResizable(True)
+        study_scroll.setWidget(self.study_panel)
+        scrollbar_width = study_scroll.style().pixelMetric(QStyle.PixelMetric.PM_ScrollBarExtent)
+        study_scroll.setMinimumWidth(self.study_panel.minimumSizeHint().width() + scrollbar_width + 8)
+        self.study_dock.setWidget(study_scroll)
+        self.study_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self.addDockWidget(Qt.LeftDockWidgetArea, self.study_dock)
+        self.study_dock.hide()
+
+        self.anatomy_panel = AnatomyPanel()
+        self.anatomy_dock = QDockWidget("Анатомия", self)
+        self.anatomy_dock.setObjectName("anatomy_dock")
+        self.anatomy_dock.setWidget(self.anatomy_panel)
+        self.anatomy_dock.setAllowedAreas(Qt.LeftDockWidgetArea | Qt.RightDockWidgetArea)
+        self.addDockWidget(Qt.RightDockWidgetArea, self.anatomy_dock)
+        self.resizeDocks([self.study_dock, self.anatomy_dock], [260, 305], Qt.Horizontal)
+
+        self.layer_combo = QComboBox()
+        self.layer_combo.setAccessibleName("Предустановка видимости анатомии")
+        for label, key in (
+            ("Режимы отображения", ""),
+            ("Вся голова", "head"), ("Череп", "skull"), ("Только головной мозг", "brain"),
+            ("Анатомические области коры", "cortex"), ("Глубокие структуры", "deep"),
+            ("Прозрачная голова", "transparent"), ("Сброс отображения", "reset"),
         ):
-            check = QCheckBox(label)
-            check.setToolTip(f"Показать {label.lower()} срез")
-            check.setProperty("slicePlane", plane)
-            self._connect(check, "toggled", self._on_slice_visibility_changed)
-            slice_row.addWidget(check)
-            self.slice_checks[plane] = check
+            self.layer_combo.addItem(label, key)
+        self._connect(self.layer_combo, "activated", self._apply_layer_preset)
+        self.anatomy_panel.layout().insertWidget(0, self.layer_combo)
 
-            slider = QSlider(Qt.Horizontal)
-            slider.setRange(-1000, 1000)
-            slider.setValue(0)
-            slider.setProperty("slicePlane", plane)
-            self._connect(slider, "valueChanged", partial(_move_slice, slider))
-            self.slice_sliders[plane] = slider
-            slice_row.addWidget(slider, 1)
-
-            position = QLabel("—")
-            position.setMinimumWidth(62)
-            position.setAlignment(Qt.AlignRight | Qt.AlignVCenter)
-            slice_row.addWidget(position)
-            self.slice_labels[plane] = position
-        layout.addLayout(slice_row)
-
-        bottom = QDockWidget("Вид и инструменты", self)
-        bottom.setObjectName("bottom_dock")
-        bottom.setWidget(bottom_widget)
-        self.addDockWidget(Qt.BottomDockWidgetArea, bottom)
-        self.bottom_dock = bottom
+        for panel in (self.study_dock, self.anatomy_dock, self.toolbar):
+            self.view_menu.addAction(panel.toggleViewAction())
+        anatomy_action = self.anatomy_dock.toggleViewAction()
+        anatomy_action.setShortcut(QKeySequence("Ctrl+Shift+A"))
+        self.toolbar.addAction(anatomy_action)
+        self.processing_menu.addAction(self.study_dock.toggleViewAction())
 
     def _create_central_widget(self) -> None:
         self.viewer = ViewerWidget()
-        self.setCentralWidget(self.viewer)
+        self.viewer.setMinimumSize(160, 140)
+        self.mri_view = MRIView(self.viewer.slices)
+        self.slice_sliders = self.mri_view.sliders
+        self.slice_checks = self.mri_view.checks
+        self.slice_labels = self.mri_view.labels
+        self.splitter = QSplitter(Qt.Horizontal)
+        self.splitter.setChildrenCollapsible(False)
+        self.splitter.addWidget(self.viewer)
+        self.splitter.addWidget(self.mri_view)
+        self.splitter.setStretchFactor(0, 1)
+        self.splitter.setStretchFactor(1, 1)
+        self.mri_view.hide()
+
+        self.clip_controls = QWidget()
+        row = QHBoxLayout(self.clip_controls)
+        row.setContentsMargins(6, 2, 6, 2)
+        self.clip_direction = QComboBox()
+        for plane, label in PLANE_NAMES.items():
+            self.clip_direction.addItem(label, plane)
+        self.clip_direction.setAccessibleName("Направление разреза")
+        row.addWidget(self.clip_direction)
+        self.clip_slider = QSlider(Qt.Horizontal)
+        self.clip_slider.setAccessibleName("Положение разреза")
+        row.addWidget(self.clip_slider, 1)
+        self.clip_mm = QLabel("—")
+        row.addWidget(self.clip_mm)
+        self.clip_reverse = QToolButton()
+        self.clip_reverse.setText("Сторона")
+        self.clip_reverse.setCheckable(True)
+        self.clip_reverse.setToolTip("Сменить сторону отсечения")
+        row.addWidget(self.clip_reverse)
+        reset = QToolButton()
+        reset.setText("В центр")
+        row.addWidget(reset)
+        self.clip_colors = QCheckBox("Ткани")
+        self.clip_colors.setToolTip("Наложить карту сегментации на плоскость разреза")
+        self.clip_colors.setChecked(True)
+        row.addWidget(self.clip_colors)
+        self.clip_controls.hide()
+        self._connect(self.clip_direction, "currentIndexChanged", self._reset_clip)
+        self._connect(self.clip_slider, "valueChanged", self._move_clip)
+        self._connect(self.clip_reverse, "toggled", self._update_clip)
+        self._connect(self.clip_colors, "toggled", self._update_clip)
+        self._connect(reset, "clicked", self._reset_clip)
+
+        center = QWidget()
+        layout = QVBoxLayout(center)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(0)
+        layout.addWidget(self.clip_controls)
+        layout.addWidget(self.splitter, 1)
+        self.setCentralWidget(center)
 
     def _create_status_bar(self) -> None:
         status = QStatusBar()
         self.setStatusBar(status)
         self.status_label = QLabel("Готово")
-        status.addWidget(self.status_label)
+        self.status_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status.addWidget(self.status_label, 1)
         self.view_label = QLabel("Масштаб: —")
         status.addPermanentWidget(self.view_label)
+        self.point_label = QLabel()
+        self.point_label.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        status.addWidget(self.point_label, 1)
+        self.point_label.hide()
 
     def _connect_signals(self) -> None:
         self._connect(self.study_panel, "import_requested", self.import_mri)
@@ -435,7 +552,15 @@ class MainWindow(QMainWindow):
         self._connect(self.viewer, "electrode_picked", self._on_electrode_picked)
         self._connect(self.viewer, "electrode_moved", self._on_electrode_moved)
         self._connect(self.viewer, "empty_clicked", self._on_empty_clicked)
-        self._connect(self.viewer, "camera_changed", self._update_zoom_label)
+        self._connect(self.viewer, "camera_changed", self._on_camera_changed)
+        self._connect(self.viewer, "anatomy_picked", self._on_anatomy_picked)
+        self._connect(self.anatomy_panel, "structure_selected", self._select_structure)
+        self._connect(self.anatomy_panel, "isolate_toggled", self._toggle_isolation)
+        self._connect(self.anatomy_panel, "focus_requested", self._focus_structure)
+        self._connect(self.mri_view, "point_selected", self._on_mri_point)
+        self._connect(self.mri_view, "slice_changed", self._move_mri_slice)
+        self._connect(self.mri_view, "plane_toggled", self._show_mri_plane)
+        self._connect(self.mri_view, "source_changed", self._refresh_point_label)
 
         self.history.on_change = self._update_actions
 
@@ -443,6 +568,7 @@ class MainWindow(QMainWindow):
     def new_project(self) -> None:
         if not self._confirm_discard():
             return
+        self._reset_display()
         self.project = create_project("Новый проект")
         self.surfaces.clear()
         self.volumes.clear()
@@ -452,10 +578,13 @@ class MainWindow(QMainWindow):
         self.viewer.scene.clear_structures()
         self.viewer.scene.clear_electrodes()
         self.viewer.clear_landmarks()
+        self.study_panel.reset_processing_log()
         self.study_panel.update_project_info(self.project)
         self.study_panel.set_buttons_enabled(False)
         self.anatomy_panel.set_structures([])
         self.anatomy_panel.set_electrodes([])
+        self.anatomy_panel.set_qc_report(None)
+        self._update_actions()
         self.status_label.setText("Создан новый проект")
 
     def open_project_dialog(self) -> None:
@@ -465,19 +594,37 @@ class MainWindow(QMainWindow):
             self, "Открыть проект", str(Path.home()), "Проект NeuroMap (*.nm3d)"
         )
         if path:
-            self.load_project(Path(path))
+            target = Path(path)
+            self._loading_project = True
+            self.status_label.setText(f"Открытие проекта: {target.name}…")
+            self._update_actions()
+            self._start_display_job("project", target, open_project, target, priority=2)
 
     def load_project(self, path: Path) -> None:
+        if self._loading_project or (self._worker is not None and self._worker.isRunning()):
+            return
         try:
             project = open_project(path)
         except Exception as exc:  # noqa: BLE001
             QMessageBox.critical(self, "Ошибка", f"Не удалось открыть проект:\n{exc}")
             return
+        self._install_project(project, path)
+
+    def _install_project(self, project: Project, path: Path) -> None:
+        self._reset_display()
         self.project = project
+        self.electrode_editor = None
+        self.landmark_editor = None
         self.surfaces.clear()
         self.volumes.clear()
         self.history.clear()
+        self.viewer.scene.clear_structures()
+        self.viewer.scene.clear_electrodes()
+        self.viewer.clear_landmarks()
         self._reload_surfaces()
+        self._load_processing_log()
+        self.anatomy_panel.set_qc_report(project.settings.get("qc"))
+        self._show_alignment_report()
         self.study_panel.update_project_info(project)
         self.study_panel.set_buttons_enabled(bool(project.study.series))
         self.study_panel.set_series(
@@ -486,10 +633,11 @@ class MainWindow(QMainWindow):
         self._refresh_anatomy_panel()
         self._refresh_electrodes()
         self._load_slice_volume()
+        self._update_actions()
         self.status_label.setText(f"Проект открыт: {path.name}")
 
     def save_project(self) -> None:
-        if self.project is None:
+        if self._loading_project or self.project is None:
             return
         if self.project.path is None:
             self.save_project_as()
@@ -502,7 +650,7 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Проект сохранён: {self.project.path}")
 
     def save_project_as(self) -> None:
-        if self.project is None:
+        if self._loading_project or self.project is None:
             return
         directory = self.config.last_directory or str(Path.home())
         path, _ = QFileDialog.getSaveFileName(
@@ -519,6 +667,11 @@ class MainWindow(QMainWindow):
         self.status_label.setText(f"Проект сохранён: {self.project.path}")
 
     def _confirm_discard(self) -> bool:
+        if self._loading_project:
+            return False
+        if self._worker is not None and self._worker.isRunning():
+            QMessageBox.information(self, "Занято", "Дождитесь завершения текущей операции.")
+            return False
         if self.project is None:
             return True
         if self.project.path is not None and self.project.path.exists():
@@ -536,6 +689,10 @@ class MainWindow(QMainWindow):
 
     # -- import and processing ---------------------------------------------
     def import_mri(self) -> None:
+        if self._loading_project:
+            return
+        if self._worker is not None and self._worker.isRunning():
+            return
         if self.project is None:
             self.new_project()
         dialog = ImportDialog(self)
@@ -567,10 +724,19 @@ class MainWindow(QMainWindow):
             volume = Path(result.get("volume", ""))
             if volume.parent.name:
                 self.project.cache_id = volume.parent.name
+        if self._combined_model():
+            self._clear_segmented_model()
+            self.project.settings.pop("segmentation", None)
+            self.study_panel.reset_processing_log()
+            self._refresh_anatomy_panel()
         existing = [s for s in self.project.study.series if s.uid != info.uid]
         self.project.study.series = [*existing, info]
         self.project.study.active_series_uid = info.uid
-        self.project.source_paths = [str(self._cache_dir() / "source.nii.gz")]
+        source = self._cache_dir() / "source.nii.gz"
+        self.project.source_paths = [str(source)]
+        if source.is_file():
+            self.project.anatomy_payloads["display/source.nii.gz"] = str(source)
+        self._load_slice_volume(preserve_position=False)
         self.study_panel.set_series(
             [(s.uid, s.description or s.uid) for s in self.project.study.series]
         )
@@ -584,7 +750,7 @@ class MainWindow(QMainWindow):
     def run_preprocessing(self) -> None:
         if self.project is None:
             return
-        source = self._cache_dir() / "source.nii.gz"
+        source = self._saved_t1()
         if not source.exists():
             QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
             return
@@ -610,38 +776,180 @@ class MainWindow(QMainWindow):
         self._load_slice_volume()
         self.status_label.setText("Предобработка завершена")
 
-    def _load_slice_volume(self) -> None:
-        """Give the anatomical slice planes the volume to cut from.
+    def _segmentation_metadata(self) -> dict:
+        return (self.project.settings.get("segmentation") or {}) if self.project else {}
 
-        Without a volume the cutters have nothing to cut and the slice
-        sliders stay without effect.
-        """
-        cache = self._cache_dir()
-        for name in ("preprocessed.nii.gz", "source.nii.gz"):
-            path = cache / name
-            if not path.exists():
-                continue
-            try:
-                import SimpleITK as sitk
+    def _combined_model(self) -> bool:
+        return self._segmentation_metadata().get("algorithm") == COMBINED_MODE
 
-                image = sitk.ReadImage(str(path))
-            except Exception:  # noqa: BLE001
-                continue
-            self.volumes["slice_source"] = image
-            self.viewer.slices.set_volume(image)
-            self._refresh_slice_sliders()
+    def _saved_t1(self) -> Path:
+        saved = self.project.anatomy_payloads.get(self._segmentation_metadata().get("source"))
+        saved = saved or self.project.anatomy_payloads.get("display/source.nii.gz")
+        local = self._cache_dir() / "source.nii.gz"
+        if saved and Path(saved).is_file():
+            return Path(saved)
+        return local
+
+    def _load_processing_log(self) -> None:
+        enabled = self._combined_model()
+        self.study_panel.reset_processing_log(enabled)
+        if enabled:
+            names = {"recon-all.stdout.log", "charm.log"}
+            for key, path in self.project.anatomy_payloads.items():
+                if Path(key).name in names and Path(path).is_file():
+                    self.study_panel.append_processing_log(f"{key}\n{log_tail(Path(path), 64000)}")
+
+    def _start_display_job(self, kind, key, func, *args, priority=0) -> None:
+        job = _DisplayJob(self._display_generation, kind, key, func, args)
+        job.signal.finished.connect(self._finish_display_job, Qt.QueuedConnection)
+        self._display_pool.start(job, priority)
+
+    @Slot(object)
+    def _finish_display_job(self, payload) -> None:
+        generation, kind, key, result, error = payload
+        if self._shutting_down or generation != self._display_generation:
             return
+        if kind == "project":
+            self._loading_project = False
+            if result is None:
+                self._update_actions()
+                self.status_label.setText("Ошибка открытия проекта")
+                QMessageBox.critical(self, "Ошибка", f"Не удалось открыть проект:\n{error}")
+                return
+            self._install_project(result, key)
+        elif kind == "mri":
+            if key != self._slice_revision:
+                return
+            if result is None:
+                self.mri_view.update_volume("МРТ недоступно")
+                self.mri_view.setToolTip(error or "")
+                return
+            self._set_slice_volume(*result)
+        elif kind == "surface":
+            revision, structure_key = key
+            if revision != self._mesh_revision:
+                return
+            self._pending_surfaces.discard(structure_key)
+            if result is None or not result.n_faces:
+                self._failed_surfaces.add(structure_key)
+                if self._focus_when_loaded == structure_key:
+                    self._focus_when_loaded = None
+                self.status_label.setText(f"Поверхность недоступна: {structure_key}")
+                self.status_label.setToolTip(error or "")
+                self._fit_initial_camera()
+                return
+            self.surfaces[structure_key] = result
+            structure = self.project.structure(structure_key)
+            if self._display_visibility(structure):
+                self._show_surface(structure_key, result, structure)
+            if self._focus_when_loaded == structure_key:
+                self._focus_structure(structure_key)
+            self._fit_initial_camera()
+            if self.clip_action.isChecked():
+                self._reset_clip_bounds_if_needed()
+        elif kind == "volume":
+            revision, key = key
+            if revision != self._measurement_revision:
+                return
+            self._pending_measurements.discard(key)
+            self._volume_measurements[key] = result
+            if self._selection == key:
+                self._update_structure_details()
+
+    def _fit_initial_camera(self):
+        if self._initial_camera and not self._pending_surfaces:
+            if self.viewer.scene.structure_actors:
+                self.viewer.reset_camera()
+                self._initial_camera = False
+
+    def _invalidate_measurements(self):
+        self._measurement_revision += 1
+        self._pending_measurements.clear()
+        self._volume_measurements.clear()
+
+    def _reset_display(self) -> None:
+        self._display_generation += 1
+        self._display_pool.clear()
+        self._pending_surfaces.clear()
+        self._failed_surfaces.clear()
+        self._invalidate_measurements()
+        self._display_defaults.clear()
+        self._display_paths.clear()
+        self._selection = None
+        self._focus_when_loaded = None
+        self._initial_camera = False
+        self._isolation = None
+        self.anatomy_panel.isolate_button.setChecked(False)
+        self.anatomy_panel.search.clear()
+        self.viewer.scene.select_structure(None)
+        self.viewer.scene.set_clip()
+        self.clip_action.setChecked(False)
+        for check in self.slice_checks.values():
+            check.setChecked(False)
+        self.viewer.slices.set_overlay(None)
+        self._saved_slice_positions.clear()
+        self._point = None
+        self._point_structure = None
+        self.viewer.scene.mark_point(None)
+        self.mri_view.crosshair = None
+        self.volumes.clear()
+        self.mri_view.update_volume()
+        self.viewer.render()
+
+    def _load_slice_volume(self, preserve_position=True) -> None:
+        """Prefer the original T1 and fall back to the working MRI for older projects."""
+        original = self._saved_t1()
+        candidates = [original, self._cache_dir() / "preprocessed.nii.gz"]
+        candidates.extend(
+            Path(path) for path in self.project.source_paths if Path(path).suffix in {".nii", ".gz"}
+        )
+        candidates = list(dict.fromkeys(path for path in candidates if path.is_file()))
+        old_overlay = self.viewer.slices.overlay
+        if preserve_position and old_overlay:
+            self._saved_slice_positions = {
+                plane: self.viewer.slices.position(plane) for plane in PLANE_AXES
+            }
+        elif not preserve_position:
+            self._saved_slice_positions = {}
+            self._point = None
+            self._point_structure = None
+        self.volumes.pop("slice_source", None)
+        self.viewer.slices.set_overlay(None)
+        self._display_paths = volume_paths(self.project, self._cache_dir())
+        available = candidates or self._display_paths
+        self.mri_view.update_volume("Подготовка срезов…" if available else "МРТ недоступно")
+        self._slice_revision += 1
+        if available:
+            self._start_display_job("mri", self._slice_revision, prepare_mri, candidates,
+                                    self._display_paths.copy(), tuple(self.project.structures),
+                                    priority=1)
+        self._refresh_display()
+
+    def _set_slice_volume(self, image, overlay) -> None:
+        if image is not None:
+            self.volumes["slice_source"] = image
+        if add_charm_tissues(self.project, overlay.charm_labels):
+            overlay.structures = tuple(self.project.structures)
+            self._refresh_anatomy_panel()
+        self.viewer.slices.set_overlay(overlay)
+        for plane, position in self._saved_slice_positions.items():
+            self.viewer.slices.set_position(plane, position)
+        self._saved_slice_positions = {}
+        for plane, check in self.slice_checks.items():
+            self.viewer.slices.set_plane(plane, check.isChecked() and not self.clip_action.isChecked())
+        self.mri_view.update_volume()
+        if self.clip_action.isChecked():
+            for check in self.slice_checks.values():
+                check.setEnabled(False)
+        warnings = list(overlay.errors)
+        if not overlay.has_mri:
+            warnings.insert(0, "Исходное МРТ недоступно. Показана карта сегментации.")
+        self.mri_view.setToolTip("\n".join(warnings))
+        self._reset_clip_bounds_if_needed()
+        self._refresh_display()
 
     def _refresh_slice_sliders(self) -> None:
-        """Enable the sliders and put the planes into the middle of the volume."""
-        for plane, slider in self.slice_sliders.items():
-            low, high = self.viewer.slices.range(plane)
-            slider.setEnabled(high > low)
-            # A slider value of 0 corresponds to the middle of the range.
-            slider.blockSignals(True)
-            slider.setValue(0)
-            slider.blockSignals(False)
-            self._update_slice_label(plane)
+        self.mri_view.update_volume()
 
     def _format_quality(self, quality: dict) -> str:
         lines = []
@@ -653,20 +961,24 @@ class MainWindow(QMainWindow):
     def run_segmentation(self) -> None:
         if self.project is None:
             return
-        source = self._cache_dir() / "preprocessed.nii.gz"
+        if self._worker is not None and self._worker.isRunning():
+            return
+        settings = self.config.processing.to_dict()
+        combined = settings.get("skull_mode") == COMBINED_MODE
+        original = self._saved_t1()
+        source = original if combined else self._cache_dir() / "preprocessed.nii.gz"
         if not source.exists():
-            source = self._cache_dir() / "source.nii.gz"
+            source = original
         if not source.exists():
             QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
             return
         from ...mri.pipeline import run_segmentation
 
-        settings = self.config.processing.to_dict()
-
         # The backend of the automatic mode is checked before the run: the
         # absence of SynthStrip is reported and the user can choose the legacy
         # method explicitly.  The mode is never replaced silently.
-        if settings.get("brain_extraction_mode", "automatic") == "automatic":
+        if (settings.get("skull_mode") not in FULL_HEAD_MODES
+                and settings.get("brain_extraction_mode", "automatic") == "automatic"):
             from ...segmentation.synthstrip import detect_synthstrip
 
             info = detect_synthstrip()
@@ -692,36 +1004,124 @@ class MainWindow(QMainWindow):
 
         self._run_task(
             "Сегментация",
-            run_segmentation,
+            partial(
+                run_segmentation,
+                study=self.project.study,
+                source_path=str(original) if original.is_file() else None,
+            ),
             (str(source), str(self._cache_dir()), settings),
             self._on_segmentation_done,
+            show_log=combined,
         )
 
     def _on_segmentation_done(self, result: dict) -> None:
         error = result.get("error")
         if error:
-            # The backend was missing: the user is told and the legacy mode is
+            # The backend was missing: the user is told and the fallback is
             # offered.  Nothing is segmented silently with another algorithm.
+            if result.get("algorithm") == COMBINED_MODE:
+                self.study_panel.append_processing_log(error)
+                hint = "Подробности доступны в журнале обработки."
+            elif result.get("available_skull_modes"):
+                hint = "В настройках сегментации головы можно выбрать встроенный метод."
+            elif result.get("available_regions_modes"):
+                hint = (
+                    "Выберите геометрическую сегментацию участков мозга в "
+                    "настройках или установите SynthSeg."
+                )
+            else:
+                hint = "Выберите режим Legacy в настройках, чтобы продолжить."
             QMessageBox.warning(
                 self,
                 "Сегментация не выполнена",
-                f"{error}\n\nВыберите режим Legacy в настройках, чтобы продолжить.",
+                f"{error}\n\n{hint}",
             )
-            self.status_label.setText("Сегментация не выполнена: backend недоступен")
+            self.status_label.setText("Сегментация не выполнена")
             return
+
+        metadata = result.get("segmentation") or {}
+        combined = metadata.get("algorithm") == COMBINED_MODE
+        whole_charm = metadata.get("algorithm") in {"charm", COMBINED_MODE}
+        previous = self.project.settings.get("segmentation") or {}
+        previous_charm = previous.get("algorithm") in {"charm", COMBINED_MODE}
+        masks = result.get("masks", {})
+        if previous.get("algorithm") == COMBINED_MODE and not combined:
+            from shutil import copyfile
+
+            original = self._saved_t1()
+            target = self._cache_dir() / "source.nii.gz"
+            if original != target and original.is_file():
+                copyfile(original, target)
+        if whole_charm or previous_charm:
+            self._clear_segmented_model()
+        self._invalidate_measurements()
+        for key, path in masks.items():
+            self.project.register_volume(key, path)
 
         for data in result.get("structures", []):
             structure = Structure.from_dict(data)
             self.project.add_structure(structure)
+            if not whole_charm and structure.key in {"csf", "skull"}:
+                key = structure.key
+                mask_path = masks.get(key)
+                if mask_path:
+                    self.project.register_volume(key, mask_path)
+                else:
+                    self.project._volume_payloads.pop(key, None)
+                self.project._mesh_payloads.pop(key, None)
+                self.surfaces.pop(key, None)
+                self.viewer.remove_surface(key)
+                self._mesh_revision += 1
+                self._pending_surfaces.clear()
+                self._failed_surfaces.clear()
         self.project.warnings.extend(result.get("warnings", []))
-        metadata = result.get("segmentation") or {}
         if metadata:
             self.project.settings["segmentation"] = metadata
+        if combined:
+            self.project.anatomy_payloads.update(result["anatomy_payloads"])
+            for key, path in result["meshes"].items():
+                self.project.register_mesh(key, path)
+            self._reload_surfaces()
+            self._show_alignment_report()
         self.project.settings["qc"] = result.get("qc")
         self.anatomy_panel.set_qc_report(result.get("qc"))
         self._refresh_anatomy_panel()
         self._load_slice_volume()
+        if not combined and previous.get("algorithm") == COMBINED_MODE:
+            self.study_panel.reset_processing_log()
         self.status_label.setText("Сегментация завершена")
+
+    def _clear_segmented_model(self) -> None:
+        self.project.structures.clear()
+        self.project._volume_payloads.clear()
+        self.project._mesh_payloads.clear()
+        source = self.project.anatomy_payloads.get("display/source.nii.gz")
+        self.project.anatomy_payloads.clear()
+        if source:
+            self.project.anatomy_payloads["display/source.nii.gz"] = source
+        self._mesh_revision += 1
+        self._pending_surfaces.clear()
+        self._failed_surfaces.clear()
+        self._invalidate_measurements()
+        self._display_defaults.clear()
+        self._focus_when_loaded = None
+        self.anatomy_panel.isolate_button.setChecked(False)
+        for key in self.surfaces:
+            self.viewer.remove_surface(key)
+        self.surfaces.clear()
+
+    def _show_alignment_report(self) -> None:
+        alignment = self._segmentation_metadata().get("alignment")
+        if not alignment:
+            return
+        cortex = alignment["cortex_in_charm_brain_or_csf_fraction"]
+        fem = alignment["fem"]
+        self.study_panel.set_quality_report(
+            f"Кора FreeSurfer в тканях мозга и ликворе CHARM: {cortex:.1%}\n"
+            f"FEM: {fem['tetrahedra']:,} тетраэдров, "
+            f"{fem['vertices_in_t1_fraction']:.1%} узлов в поле T1.\n"
+            + "\n".join(self.project.warnings)
+        )
 
     def review_segmentation(self) -> None:
         """Show the masks on the MRI and let the user correct the boundary."""
@@ -729,7 +1129,9 @@ class MainWindow(QMainWindow):
             return
         source = self._cache_dir() / "preprocessed.nii.gz"
         if not source.exists():
-            source = self._cache_dir() / "source.nii.gz"
+            source = self._saved_t1()
+        if self._combined_model():
+            source = self._saved_t1()
         if not source.exists():
             QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
             return
@@ -742,9 +1144,16 @@ class MainWindow(QMainWindow):
         image = sitk.ReadImage(str(source))
         masks: dict[str, object] = {}
         mask_dir = self._cache_dir() / "masks"
+        combined = self._combined_model()
         for key in ("skin", "skull", "brain", "gray_matter", "white_matter",
                     "cerebellum", "brainstem", "spinal_cord", "csf"):
-            path = mask_dir / f"{key}.nii.gz"
+            if combined:
+                saved = self.project._volume_payloads.get(key)
+                if not saved:
+                    continue
+                path = Path(saved)
+            else:
+                path = mask_dir / f"{key}.nii.gz"
             if not path.exists():
                 continue
             try:
@@ -756,7 +1165,8 @@ class MainWindow(QMainWindow):
         cut_position = None
         cut_range = None
         direction = np.array([0.0, 0.0, 1.0])
-        if brain is not None:
+        whole_charm = self._segmentation_metadata().get("algorithm") in {"charm", COMBINED_MODE}
+        if brain is not None and not whole_charm:
             analysis = analyze_neck(brain, image)
             if analysis.cut_position_mm is not None:
                 cut_position = analysis.cut_position_mm
@@ -786,6 +1196,9 @@ class MainWindow(QMainWindow):
         target = mask_dir / "brain.nii.gz"
         sitk.WriteImage(corrected, str(target), True)
         masks["brain"] = corrected
+        self.project.register_volume("brain", target)
+        self._invalidate_measurements()
+        self._load_slice_volume()
 
         self.project.history.append(
             {
@@ -817,14 +1230,23 @@ class MainWindow(QMainWindow):
             return
         source = self._cache_dir() / "preprocessed.nii.gz"
         if not source.exists():
-            source = self._cache_dir() / "source.nii.gz"
+            source = self._saved_t1()
+        if self._combined_model():
+            source = self._saved_t1()
         if not source.exists():
             QMessageBox.information(self, "Нет данных", "Сначала импортируйте исследование МРТ.")
             return
         # The surfaces are built from the masks of the segmentation stage.  When
         # they are missing the run would finish without a single surface, which
         # looks like a failure of the button.
-        masks = self._cache_dir() / "masks"
+        output = self._cache_dir()
+        if self._combined_model():
+            skull = self.project._volume_payloads.get("skull")
+            if not skull:
+                QMessageBox.information(self, "Нет масок", "В проекте отсутствует карта черепа CHARM.")
+                return
+            output = Path(skull).parent.parent
+        masks = output / "masks"
         if not masks.is_dir() or not any(masks.glob("*.nii.gz")):
             QMessageBox.information(
                 self,
@@ -838,58 +1260,98 @@ class MainWindow(QMainWindow):
         self._run_task(
             "Трёхмерная реконструкция",
             run_reconstruction,
-            (str(source), str(self._cache_dir()), self.config.processing.to_dict()),
+            (str(source), str(output), self.config.processing.to_dict()),
             self._on_reconstruction_done,
         )
 
     def _on_reconstruction_done(self, result: dict) -> None:
-        for key, path in result.get("meshes", {}).items():
-            try:
-                surface = load_surface_npz(path)
-            except Exception:  # noqa: BLE001
-                continue
-            self.surfaces[key] = surface
-            structure = self.project.structure(key) if self.project else None
-            color = structure.color if structure else surface.color
-            opacity = structure.opacity if structure else surface.opacity
-            visible = structure.visible if structure else True
-            self.viewer.add_surface(key, surface, color=color, opacity=opacity, visible=visible)
-            if self.project is not None:
-                self.project.register_mesh(key, path)
-        self.viewer.reset_camera()
+        meshes = result.get("meshes", {})
+        for key, path in meshes.items():
+            self.project.register_mesh(key, path)
+            self.surfaces.pop(key, None)
+            self.viewer.remove_surface(key)
+        self._reload_surfaces()
         self._refresh_anatomy_panel()
-        for warning in result.get("warnings", []):
-            self.project.warnings.append(warning)
-        if not self.surfaces:
+        self.project.warnings.extend(result.get("warnings", []))
+        if not meshes:
             message = "Реконструкция завершена, но ни одной поверхности построить не удалось"
-            self.status_label.setText(message)
             self.project.warnings.append(message)
-            return
-        self.status_label.setText(
-            f"Реконструкция завершена: построено {len(self.surfaces)} поверхностей"
-        )
+        else:
+            message = f"Реконструкция завершена: построено {len(meshes)} поверхностей"
+        self.status_label.setText(message)
 
     def _reload_surfaces(self) -> None:
-        """Load the meshes stored in the project archive."""
+        """Queue visible geometry on open. Hidden layers are loaded on demand."""
         if self.project is None:
             return
-        payloads = getattr(self.project, "_mesh_payloads", {})
-        for key, path in payloads.items():
-            try:
-                surface = load_surface_npz(path)
-            except Exception:  # noqa: BLE001
-                continue
-            self.surfaces[key] = surface
-            structure = self.project.structure(key)
+        self._mesh_revision += 1
+        self._pending_surfaces.clear()
+        self._failed_surfaces.clear()
+        self._display_paths = volume_paths(self.project, self._cache_dir())
+        self._initial_camera = not self.viewer.scene.structure_actors
+        self._refresh_surface_visibility()
+        # The existing electrode and landmark tools also use the skin mesh
+        # while it is hidden.
+        if "skin" in self.project._mesh_payloads:
+            self._request_surface("skin")
+
+    def _request_surface(self, key: str) -> None:
+        if key in self.surfaces or key in self._pending_surfaces or key in self._failed_surfaces:
+            return
+        structure = self.project.structure(key)
+        mesh_key = (structure.mesh_key if structure else None) or key
+        mesh = self.project._mesh_payloads.get(mesh_key)
+        mask = self._display_paths.get(structure.mask_key) if structure else None
+        if mesh is None and (mask is None or structure.status == "unavailable"):
+            return
+        label = structure.label_value if structure else None
+        self._pending_surfaces.add(key)
+        self._start_display_job("surface", (self._mesh_revision, key), load_surface,
+                                mesh, mask, label, key)
+
+    def _show_surface(self, key, surface, structure):
+        actors = self.viewer.scene.structure_actors
+        if key not in actors:
+            first = not actors
             self.viewer.add_surface(
-                key,
-                surface,
-                color=structure.color if structure else surface.color,
+                key, surface, color=structure.color if structure else surface.color,
                 opacity=structure.opacity if structure else surface.opacity,
-                visible=structure.visible if structure else True,
             )
-        if self.surfaces:
-            self.viewer.reset_camera()
+            if first and self._initial_camera:
+                self.viewer.scene.reset_camera()
+                self._update_zoom_label()
+        else:
+            self.viewer.set_surface_visibility(key, True)
+
+    def _display_visibility(self, structure):
+        if structure is None:
+            return self._isolation is None
+        if self._isolation:
+            return structure.key == self._isolation
+        return structure.visible
+
+    def _refresh_surface_visibility(self) -> None:
+        if self.project is None:
+            return
+        # A vintage project may contain meshes with no corresponding tree item.
+        by_mesh = {s.mesh_key or s.key for s in self.project.structures}
+        for key in self.project._mesh_payloads.keys() - by_mesh:
+            if self._isolation is None:
+                self._set_visible_surface(key, None, True)
+            else:
+                self.viewer.set_surface_visibility(key, False)
+        for structure in self.project.structures:
+            self._set_visible_surface(structure.key, structure, self._display_visibility(structure))
+
+    def _set_visible_surface(self, key, structure, visible):
+        if not visible:
+            self.viewer.set_surface_visibility(key, False)
+        elif key in self.surfaces:
+            self._show_surface(key, self.surfaces[key], structure)
+        elif key not in self.viewer.scene.structure_actors:
+            self._request_surface(key)
+        else:
+            self.viewer.set_surface_visibility(key, True)
 
     # -- landmarks and coordinate system -----------------------------------
     def edit_landmarks(self) -> None:
@@ -967,7 +1429,7 @@ class MainWindow(QMainWindow):
         if self.project.coordinate_system is None:
             return
 
-        system_name = self.system_combo.currentText()
+        system_name = self.config.processing.electrode_system
         system = get_system(system_name)
         before = self.history.capture()
         try:
@@ -1150,112 +1612,320 @@ class MainWindow(QMainWindow):
 
     # -- layers ---------------------------------------------------------------
     def _apply_layer_preset(self, index: int) -> None:
-        if self.project is None or index < 0:
+        key = self.layer_combo.itemData(index)
+        self.layer_combo.setCurrentIndex(0)
+        if self.project is None or not key:
             return
-        preset = LAYER_PRESETS[index]
+        self.anatomy_panel.isolate_button.setChecked(False)
+        outer = {StructureKind.SKIN, StructureKind.SKULL, StructureKind.DURA,
+                 StructureKind.ARACHNOID, StructureKind.PIA, StructureKind.CSF}
+        algorithm = self._segmentation_metadata().get("algorithm", "")
         for structure in self.project.structures:
-            structure.visible = structure.kind in preset.kinds
-            self.viewer.set_surface_visibility(
-                structure.key, structure.visible
-            )
-        self._refresh_anatomy_panel()
+            default_visible, default_opacity, default_color = self._display_defaults[structure.key]
+            group = group_path(structure, source_name(structure, algorithm))[0]
+            structure.opacity = default_opacity
+            if key == "reset":
+                structure.visible = default_visible
+                if structure.color != default_color:
+                    self._on_structure_color(structure.key, default_color)
+            elif key == "head":
+                structure.visible = structure.key in {"skin", "skull", "gray_matter", "white_matter", "csf"}
+                structure.visible |= structure.kind in {StructureKind.CEREBELLUM, StructureKind.BRAINSTEM}
+            elif key == "skull":
+                structure.visible = structure.kind == StructureKind.SKULL
+            elif key == "brain":
+                structure.visible = structure.kind not in outer | {
+                    StructureKind.ANATOMICAL_REGION, StructureKind.CORTICAL_SURFACE, StructureKind.SPINAL_CORD
+                }
+            elif key == "cortex":
+                structure.visible = group.startswith("Кора") and structure.label_value is not None
+            elif key == "deep":
+                structure.visible = group == "Глубокие структуры мозга"
+            elif key == "transparent":
+                structure.visible = default_visible or structure.key in {"skin", "skull", "gray_matter"}
+                if structure.kind == StructureKind.SKIN:
+                    structure.opacity = 0.18
+                elif structure.kind == StructureKind.SKULL:
+                    structure.opacity = 0.28
+            self.viewer.set_surface_opacity(structure.key, structure.opacity)
+        self.anatomy_panel.set_visibility()
+        self._refresh_surface_visibility()
+        self._refresh_slice_overlays()
+        self._update_structure_details()
 
     def _on_view_mode_changed(self, index: int) -> None:
-        """Switch the visualisation into one of the four modes."""
-        if self.project is None or index < 0:
-            return
-        mode = ViewMode(self.view_mode_combo.itemData(index))
-        selected = self._selected_structure_key()
+        mode = self.view_mode_combo.itemData(index)
+        if not self.viewer.isHidden() and not self.mri_view.isHidden():
+            self._split_sizes = self.splitter.sizes()
+        self.viewer.setVisible(mode != "mri")
+        self.mri_view.setVisible(mode != "3d")
+        if mode == "joint":
+            self.splitter.setSizes(self._split_sizes)
+        self.clip_controls.setVisible(mode != "mri" and self.clip_action.isChecked())
+        self.reset_view_action.setEnabled(mode != "mri")
 
-        apply_view_mode(self.project, mode, selected=selected)
-        for structure in self.project.structures:
-            self.viewer.set_surface_visibility(structure.key, structure.visible)
-
-        if mode is ViewMode.SLICE_INSPECTION:
-            for check in self.slice_checks.values():
-                check.setChecked(True)
-            self._refresh_slice_sliders()
-        elif mode is ViewMode.MRI_OVERLAY:
-            # The MRI is drawn behind the mask: the slice planes of the
-            # source volume are switched on and only the selected structure
-            # stays visible on top of them.
-            for check in self.slice_checks.values():
-                check.setChecked(True)
-            self._refresh_slice_sliders()
-        else:
-            for check in self.slice_checks.values():
-                check.setChecked(False)
-
-        self._refresh_anatomy_panel()
-        self.status_label.setText(f"Режим просмотра: {mode.label}")
-
-    def _selected_structure_key(self) -> str | None:
-        """The key of the structure that is selected in the tree."""
-        item = self.anatomy_panel.tree.currentItem()
-        if item is None:
-            return None
-        return item.data(0, Qt.UserRole)
-
-    def _on_structure_visibility(self, key: str, visible: bool) -> None:
-        if self.project is None:
-            return
-        structure = self.project.structure(key)
-        if structure is not None:
-            structure.visible = visible
-        self.viewer.set_surface_visibility(key, visible)
-
-    def _on_structure_opacity(self, key: str, opacity: float) -> None:
-        if self.project is None:
-            return
-        structure = self.project.structure(key)
-        if structure is not None:
-            structure.opacity = opacity
-        self.viewer.set_surface_opacity(key, opacity)
-
-    def _on_structure_color(self, key: str, color) -> None:
-        if self.project is None:
-            return
-        structure = self.project.structure(key)
-        if structure is not None:
-            structure.color = tuple(float(c) for c in color)
-        self.viewer.set_surface_color(key, color)
-        # The tree shows the colour of the structure: it has to be refreshed,
-        # otherwise the panel looks unchanged.
-        self.anatomy_panel.refresh_structure_color(key, color)
-
-    # -- slices ----------------------------------------------------------------
-    def _on_slice_moved(self, plane: str, value: int) -> None:
-        low, high = self.viewer.slices.range(plane)
-        position = low + (high - low) * (value + 1000) / 2000.0
-        position = self.viewer.slices.set_position(plane, position)
-        # Moving a slider is the natural way to ask for the slice, so the
-        # plane becomes visible.
-        check = self.slice_checks.get(plane)
-        if check is not None and not check.isChecked():
-            check.setChecked(True)
-        else:
-            self.viewer.slices.set_plane(plane, True)
-            self.viewer.render()
-        self._update_slice_label(plane)
-
-    def _on_slice_visibility_changed(self, checked: bool) -> None:
-        """Show or hide the slice plane of the checkbox that was toggled."""
-        box = self.sender()
-        plane = box.property("slicePlane") if box is not None else None
-        if not plane:
-            return
-        self.viewer.slices.set_plane(str(plane), bool(checked))
+    def _select_structure(self, key: str | None) -> None:
+        self._selection = key
+        self.viewer.scene.select_structure(key)
+        if self._isolation and key and key != self._isolation:
+            self._isolation = key
+            self._refresh_surface_visibility()
+            self._refresh_slice_overlays()
+        self._update_structure_details()
         self.viewer.render()
 
-    def _update_slice_label(self, plane: str) -> None:
-        label = self.slice_labels.get(plane)
-        if label is None:
+    def _update_structure_details(self) -> None:
+        structure = self.project.structure(self._selection) if self.project and self._selection else None
+        if structure is None:
+            self.anatomy_panel.details.clear()
             return
+        algorithm = self._segmentation_metadata().get("algorithm", "")
+        source = source_name(structure, algorithm)
+        details = [source]
+        labels = structure_label_values(structure, source)
+        if labels:
+            prefix = "метки" if len(labels) > 1 else "метка"
+            details.append(f"{prefix} " + ", ".join(str(label) for label in labels))
+        side = hemisphere(structure)
+        if side:
+            details.append(side.lower())
+        payload = native_volume_source(structure, self._display_paths, self.project.anatomy_payloads)
+        if payload and payload[2]:
+            if structure.key in self._volume_measurements:
+                volume = self._volume_measurements[structure.key]
+                if volume is not None:
+                    details.append(f"{volume / 1000:.2f} см³")
+            elif structure.key not in self._pending_measurements:
+                self._pending_measurements.add(structure.key)
+                self._start_display_job("volume", (self._measurement_revision, structure.key),
+                                        measure_volume, *payload, priority=1)
+        self.anatomy_panel.details.setText(structure.label + "\n" + " · ".join(details))
+
+    def _toggle_isolation(self, enabled: bool) -> None:
+        if enabled and self._selection is None:
+            self.anatomy_panel.isolate_button.setChecked(False)
+            return
+        self._isolation = self._selection if enabled else None
+        self.anatomy_panel.isolate_button.setText("Выйти из изоляции" if enabled else "Изолировать")
+        self.anatomy_panel.isolate_button.setEnabled(enabled or self._selection is not None)
+        self._refresh_surface_visibility()
+        self._refresh_slice_overlays()
+
+    def _focus_structure(self, key: str) -> None:
+        if key not in self.viewer.scene.structure_actors:
+            self._request_surface(key)
+            if key in self._pending_surfaces:
+                self._focus_when_loaded = key
+                return
+            if key not in self.surfaces:
+                self.status_label.setText("Для структуры нет 3D-поверхности")
+                return
+            self._show_surface(key, self.surfaces[key], self.project.structure(key))
+        structure = self.project.structure(key) if self.project else None
+        if structure is not None and not self._display_visibility(structure):
+            self._on_structure_visibility(key, True)
+            self.anatomy_panel.set_visibility()
+        self._focus_when_loaded = None
+        self._initial_camera = False
+        if self.view_mode_combo.currentData() == "mri":
+            self.view_mode_combo.setCurrentIndex(self.view_mode_combo.findData("joint"))
+        self.viewer.scene.focus_structure(key)
+        self.viewer.render()
+
+    def _on_structure_visibility(self, key: str, visible: bool) -> None:
+        structure = self.project.structure(key) if self.project else None
+        if structure is None:
+            return
+        structure.visible = visible
+        self._set_visible_surface(key, structure, self._display_visibility(structure))
+        self._refresh_slice_overlays()
+
+    def _on_structure_opacity(self, key: str, opacity: float) -> None:
+        structure = self.project.structure(key) if self.project else None
+        if structure is not None:
+            structure.opacity = opacity
+            self.viewer.set_surface_opacity(key, opacity)
+            self._refresh_slice_overlays()
+
+    def _on_structure_color(self, key: str, color) -> None:
+        structure = self.project.structure(key) if self.project else None
+        if structure is not None:
+            structure.color = tuple(float(c) for c in color)
+            self.viewer.set_surface_color(key, color)
+            self.anatomy_panel.refresh_structure_color(key, color)
+            self._refresh_slice_overlays()
+
+    def _refresh_slice_overlays(self) -> None:
+        self._refresh_timer.start(0)
+
+    def _refresh_display(self) -> None:
+        self.viewer.slices.refresh_overlays()
+        self.mri_view.crosshair = (
+            self.viewer.slices.point_index(self._point) if self._point is not None else None
+        )
+        self.viewer.scene.mark_point(self._point)
+        self.mri_view.refresh()
+        self._refresh_point_label()
+        self._update_clip()
+        self.viewer.render()
+
+    # -- MRI and physical point selection ----------------------------------
+
+    def _show_mri_plane(self, plane: str, visible: bool) -> None:
+        self.viewer.slices.set_plane(plane, visible and not self.clip_action.isChecked())
+        self.viewer.render()
+
+    def _move_mri_slice(self, plane: str, index: int) -> None:
+        overlay = self.viewer.slices.overlay
+        if overlay is None:
+            return
+        axis = PLANE_AXES[plane]
+        origin, spacing = overlay.reference.GetOrigin(), overlay.reference.GetSpacing()
+        position = origin[axis] + index * spacing[axis]
+        self.viewer.slices.set_position(plane, position)
+        if self._point is not None:
+            point = list(self._point)
+            point[axis] = position
+            self._set_point(point)
+        else:
+            self.mri_view.refresh()
+            self.viewer.render()
+
+    def _on_slice_moved(self, plane: str, value: int) -> None:
+        """Show a plane in the 3D scene at a normalized position."""
         low, high = self.viewer.slices.range(plane)
-        if high <= low:
-            label.setText("—")
+        self.viewer.slices.set_position(plane, low + (high - low) * (value + 1000) / 2000)
+        self.slice_checks[plane].setChecked(True)
+        self._refresh_display()
+
+    def _set_point(self, point) -> None:
+        self._point_structure = None
+        self._point = tuple(float(v) for v in point)
+        for plane, axis in PLANE_AXES.items():
+            low, high = self.viewer.slices.range(plane)
+            if not np.isclose(self.viewer.slices.position(plane), np.clip(self._point[axis], low, high)):
+                self.viewer.slices.set_position(plane, self._point[axis])
+        self._refresh_display()
+
+    def _structure_at_point(self, source=None):
+        index = self.viewer.slices.point_index(self._point) if self._point is not None else None
+        overlay = self.viewer.slices.overlay
+        if index is not None and overlay is not None:
+            return overlay.label_at(index, source)
+        return None
+
+    def _refresh_point_label(self) -> None:
+        self.point_label.setVisible(self._point is not None)
+        if self._point is None:
             return
-        label.setText(f"{self.viewer.slices.position(plane):.1f} мм")
+        x, y, z = self._point
+        structure = self._structure_at_point(self.mri_view.source.currentData())
+        if not structure and self._point_structure and self.project:
+            structure = self.project.structure(self._point_structure)
+        name = f" · {structure.label}" if structure else ""
+        text = f"LPS ({x:.1f}, {y:.1f}, {z:.1f}) мм{name}"
+        self.point_label.setText(text)
+        self.point_label.setToolTip(text)
+
+    def _on_mri_point(self, point) -> None:
+        self._set_point(point)
+        structure = self._structure_at_point(self.mri_view.source.currentData())
+        if structure:
+            self.anatomy_panel.select_structure(structure.key)
+
+    def _on_anatomy_picked(self, key: str, point) -> None:
+        self._set_point(point)
+        section_structure = self._structure_at_point() if not key else None
+        picked_key = key or (section_structure.key if section_structure else None)
+        if picked_key:
+            self._point_structure = picked_key
+            self._refresh_point_label()
+            self.anatomy_panel.select_structure(picked_key)
+        if self.view_mode_combo.currentData() == "3d" and self.viewer.slices.overlay is not None:
+            self.view_mode_combo.setCurrentIndex(self.view_mode_combo.findData("joint"))
+
+    # -- interactive clipping ----------------------------------------------
+
+    def _on_clip_toggled(self, checked: bool) -> None:
+        if checked and self.view_mode_combo.currentData() == "mri":
+            self.view_mode_combo.setCurrentIndex(self.view_mode_combo.findData("joint"))
+        self.clip_controls.setVisible(checked and self.view_mode_combo.currentData() != "mri")
+        for plane, checkbox in self.slice_checks.items():
+            checkbox.setEnabled(not checked and self.viewer.slices.overlay is not None)
+            self._show_mri_plane(plane, checkbox.isChecked())
+        self._reset_clip_bounds_if_needed()
+        self._update_clip()
+
+    def _clip_grid(self):
+        plane = self.clip_direction.currentData()
+        axis = PLANE_AXES[plane]
+        overlay = self.viewer.slices.overlay
+        if overlay is not None:
+            image = overlay.reference
+            return image.GetOrigin()[axis], image.GetSpacing()[axis], image.GetSize()[axis]
+        bounds = [actor.GetBounds() for actor in self.viewer.scene.structure_actors.values()]
+        if not bounds:
+            return 0.0, 1.0, 0
+        low = min(bound[axis * 2] for bound in bounds)
+        high = max(bound[axis * 2 + 1] for bound in bounds)
+        return low, max((high - low) / 1000, 1e-6), 1001
+
+    def _reset_clip_bounds_if_needed(self) -> None:
+        grid = self._clip_grid()
+        if getattr(self, "_clip_grid_state", None) != grid:
+            current_grid = getattr(self, "_clip_grid_state", None)
+            old_position = (current_grid[0] + self.clip_slider.value() * current_grid[1]
+                            if current_grid and current_grid[2] else None)
+            self._configure_clip_slider(grid, old_position)
+
+    def _reset_clip(self) -> None:
+        self._configure_clip_slider(self._clip_grid())
+
+    def _configure_clip_slider(self, grid, position=None):
+        self._clip_grid_state = grid
+        origin, spacing, count = grid
+        self.clip_slider.blockSignals(True)
+        self.clip_slider.setRange(0, max(0, count - 1))
+        self.clip_slider.setEnabled(count > 1)
+        self.clip_slider.setValue((count - 1) // 2 if position is None else round((position - origin) / spacing))
+        self.clip_slider.blockSignals(False)
+        self._update_clip()
+
+    def _move_clip(self, index: int) -> None:
+        if self.clip_action.isChecked() and self.viewer.slices.overlay is not None:
+            self._move_mri_slice(self.clip_direction.currentData(), index)
+            if self._point is not None:
+                return
+        self._update_clip()
+
+    def _update_clip(self) -> None:
+        if not self.clip_action.isChecked():
+            self.viewer.scene.set_clip()
+            self.viewer.render()
+            return
+        grid = getattr(self, "_clip_grid_state", (0.0, 1.0, 0))
+        low, spacing, count = grid
+        if not count:
+            self.clip_mm.setText("—")
+            self.viewer.scene.set_clip()
+            self.viewer.render()
+            return
+        plane = self.clip_direction.currentData()
+        axis = PLANE_AXES[plane]
+        position = low + self.clip_slider.value() * spacing
+        self.clip_mm.setText(f"{position:.1f} мм")
+        origin = np.zeros(3)
+        origin[axis] = position
+        sign = -1 if self.clip_reverse.isChecked() else 1
+        normal = sign * np.asarray(PLANE_NORMALS[plane])
+        overlay = self.viewer.slices.overlay
+        section = None
+        if self.clip_colors.isChecked() and overlay is not None and overlay.maps:
+            section = self.viewer.slices.image_data(
+                plane, position, anatomy_only=True, visible_only=False, isolated=self._isolation,
+            )
+        self.viewer.scene.set_clip(normal, origin, section)
+        self.viewer.render()
 
     # -- camera ----------------------------------------------------------------
     def _on_reset_view(self) -> None:
@@ -1268,6 +1938,10 @@ class MainWindow(QMainWindow):
 
     def _on_zoom_out(self) -> None:
         self.viewer.zoom(1 / 1.25)
+        self._update_zoom_label()
+
+    def _on_camera_changed(self) -> None:
+        self._initial_camera = False
         self._update_zoom_label()
 
     def _update_zoom_label(self) -> None:
@@ -1286,7 +1960,13 @@ class MainWindow(QMainWindow):
 
         meshes = None
         if options["meshes"]:
-            meshes = {key: self.surfaces[key] for key in self.surfaces}
+            meshes = {}
+            for key, path in self.project._mesh_payloads.items():
+                try:
+                    meshes[key] = self.surfaces.get(key) or load_surface_npz(path)
+                except (OSError, ValueError, KeyError) as error:
+                    QMessageBox.critical(self, "Ошибка экспорта", f"{key}: {error}")
+                    return
         volumes = None
         if options["volumes"]:
             volumes = self._collect_volumes()
@@ -1324,7 +2004,6 @@ class MainWindow(QMainWindow):
         if dialog.exec() != SettingsDialog.Accepted:
             return
         dialog.apply_to(self.config.processing)
-        self.system_combo.setCurrentText(self.config.processing.electrode_system)
 
     # -- helpers ------------------------------------------------------------------
     def _cache_dir(self) -> Path:
@@ -1424,10 +2103,16 @@ class MainWindow(QMainWindow):
     def _refresh_anatomy_panel(self) -> None:
         if self.project is None:
             return
-        self.anatomy_panel.set_structures(self.project.structures)
-        self.anatomy_panel.set_structure_lookup(
-            {s.key: s for s in self.project.structures}
-        )
+        algorithm = self._segmentation_metadata().get("algorithm", "")
+        for structure in self.project.structures:
+            self._display_defaults.setdefault(
+                structure.key, (structure.visible, structure.opacity, structure.color)
+            )
+        self._display_paths = volume_paths(self.project, self._cache_dir())
+        self.anatomy_panel.set_structures(self.project.structures, algorithm)
+        if self.viewer.scene.structure_actors or self.project._mesh_payloads:
+            self._refresh_surface_visibility()
+        self._refresh_slice_overlays()
 
     def _refresh_electrodes(self) -> None:
         if self.project is None:
@@ -1446,11 +2131,18 @@ class MainWindow(QMainWindow):
     def _update_actions(self) -> None:
         self.undo_action.setEnabled(self.history.can_undo)
         self.redo_action.setEnabled(self.history.can_redo)
-        self.save_action.setEnabled(self.project is not None)
-        self.export_action.setEnabled(self.project is not None)
+        ready = self.project is not None and not self._loading_project
+        self.new_action.setEnabled(not self._loading_project)
+        self.open_action.setEnabled(not self._loading_project)
+        self.save_action.setEnabled(ready)
+        self.save_as_action.setEnabled(ready)
+        self.export_action.setEnabled(ready)
+        self.import_action.setEnabled(not self._loading_project)
 
     # -- background task ----------------------------------------------------------
-    def _run_task(self, title: str, func, args, on_done) -> None:
+    def _run_task(self, title: str, func, args, on_done, *, show_log=False) -> None:
+        if self._loading_project:
+            return
         if self._worker is not None and self._worker.isRunning():
             QMessageBox.information(self, "Занято", "Дождитесь завершения текущей операции.")
             return
@@ -1458,6 +2150,9 @@ class MainWindow(QMainWindow):
             # Release the connections of the previous worker so that the list
             # does not grow with every task.
             self._disconnect_sender(self._worker)
+        self._show_processing_log = show_log
+        if show_log:
+            self.study_panel.reset_processing_log(True)
         self._worker = _Worker(func, args)
         self._connect(self._worker, "progress", self._on_worker_progress)
         self._connect(self._worker, "completed", on_done)
@@ -1466,6 +2161,8 @@ class MainWindow(QMainWindow):
         self._connect(self._worker, "finished", self._on_worker_finished)
         self.study_panel.set_status(f"{title}…")
         self.study_panel.set_processing_active(True)
+        self.cancel_action.setEnabled(True)
+        self.status_label.setText(f"{title}…")
         self._worker.start()
 
     def cancel_task(self) -> None:
@@ -1478,16 +2175,24 @@ class MainWindow(QMainWindow):
         worker.cancel()
 
     def _on_worker_progress(self, value: float, message: str) -> None:
-        self.study_panel.set_progress(value, message)
+        if self._show_processing_log and message:
+            self.study_panel.append_processing_log(message)
+            self.study_panel.set_progress(value, message if " · " not in message else "")
+        else:
+            self.study_panel.set_progress(value, message)
+        if message:
+            self.status_label.setText(f"{value * 100:.0f} % · {message}")
 
     def _on_worker_finished(self) -> None:
         self.study_panel.set_progress(0.0, "Готово")
         self.study_panel.set_processing_active(False)
+        self.cancel_action.setEnabled(False)
 
     def _on_task_failed(self, message: str) -> None:
         if self._shutting_down:
             return
         self.study_panel.set_status(f"Ошибка: {message}")
+        self.status_label.setText("Ошибка обработки")
         QMessageBox.critical(self, "Ошибка обработки", message)
 
     def _on_task_cancelled(self) -> None:
@@ -1505,10 +2210,13 @@ class MainWindow(QMainWindow):
         is destroyed.  A running ``QThread`` may not be destroyed, Qt aborts
         the process in that case.
         """
+        self._shutting_down = True
+        self._display_pool.clear()
+        self._display_pool.waitForDone()
         worker = self._worker
         if worker is None:
+            self._disconnect_all()
             return
-        self._shutting_down = True
         if worker.isRunning():
             worker.cancel()
             if not worker.wait(5000):
@@ -1521,10 +2229,17 @@ class MainWindow(QMainWindow):
         self._disconnect_all()
 
     def closeEvent(self, event) -> None:  # pragma: no cover - GUI lifecycle
+        self._save_window_geometry()
         self.shutdown()
         if self.project is not None and self.project.path is not None:
             try:
                 save_project(self.project)
             except Exception:  # noqa: BLE001
                 pass
+        self._reset_display()
+        self.surfaces.clear()
+        self.viewer.scene.clear_structures()
+        self.viewer.scene.clear_electrodes()
+        self.viewer.scene.clear_landmarks()
+        self.viewer.close()
         super().closeEvent(event)

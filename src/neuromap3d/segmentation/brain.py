@@ -27,6 +27,7 @@ from dataclasses import dataclass, field
 import numpy as np
 import SimpleITK as sitk
 
+from ..mri.thresholds import minimum_intensity_mask
 from .anatomy import (
     AnatomicalStructure,
     BrainstemCordTransition,
@@ -95,6 +96,10 @@ class BrainResult:
     transition: BrainstemCordTransition | None = None
     #: The provenance of every produced structure.
     structure_status: dict[str, str] = field(default_factory=dict)
+    #: Region structures that have no dedicated field (ventricles and the deep
+    #: structures produced by SynthSeg).  The key matches a
+    #: :class:`~neuromap3d.core.project.StructureKind`.
+    structures: dict = field(default_factory=dict)
     #: Version of the backend that produced the mask.
     backend_version: str | None = None
     #: Parameters of the algorithm, for the report.
@@ -246,13 +251,7 @@ def _legacy_candidate(
     # the brain tissue and the dark skull would be classified as brain.
     interior_array = sitk.GetArrayViewFromImage(interior).astype(bool)
     threshold = _otsu(image, mask=interior_array)
-    candidate = sitk.BinaryThreshold(
-        image,
-        lowerThreshold=threshold,
-        upperThreshold=float("inf"),
-        insideValue=1,
-        outsideValue=0,
-    )
+    candidate = minimum_intensity_mask(image, threshold)
     candidate = sitk.And(candidate, interior)
     candidate = _close_mm(candidate, close_radius_mm)
 
@@ -379,6 +378,7 @@ def segment_brain_automatic(
     threads: int = 0,
     memory_budget_bytes: int | None = None,
     conform_voxsize_mm: float = 0.0,
+    regions_backend: str = "geometric",
 ) -> BrainResult:
     """Extract the brain with the SynthStrip backend.
 
@@ -397,12 +397,18 @@ def segment_brain_automatic(
     conform_voxsize_mm:
         A resolution above zero forces the conform of the backend to that
         value.
+    regions_backend:
+        ``"geometric"`` derives the brain regions from the intensity and the
+        geometry; ``"synthseg"`` uses the SynthSeg atlas-based backend instead.
 
     Raises
     ------
     SynthStripUnavailableError
         When the backend is not installed.  The error is not caught here on
         purpose: the application has to report it and offer the legacy mode.
+    SynthSegUnavailableError
+        When ``regions_backend`` is ``"synthseg"`` but SynthSeg is not
+        installed.  The error is not caught here either.
     """
     from pathlib import Path
 
@@ -414,6 +420,16 @@ def segment_brain_automatic(
     info = detect_synthstrip()
     if not info.available:
         raise SynthStripUnavailableError("SynthStrip недоступен: " + info.message)
+
+    use_synthseg = regions_backend == "synthseg"
+    if use_synthseg:
+        from . import synthseg as synthseg_module
+
+        seg_info = synthseg_module.detect_synthseg()
+        if not seg_info.available:
+            raise synthseg_module.SynthSegUnavailableError(
+                "SynthSeg недоступен: " + seg_info.message
+            )
 
     run = run_synthstrip_ex(
         image,
@@ -464,10 +480,46 @@ def segment_brain_automatic(
             "SynthStrip вернул слишком малую маску - проверьте качество исходных данных"
         )
 
-    structures = segment_anatomical_structures(image, brain, head_mask)
-    warnings.extend(_structure_warnings(structures))
+    if use_synthseg:
+        seg_output = Path(output_path).parent / "synthseg.nii.gz"
+        synthseg_module.run_synthseg(
+            image,
+            seg_output,
+            threads=threads if threads and threads > 0 else None,
+        )
+        seg = sitk.ReadImage(str(seg_output))
+        seg = sitk.Resample(seg, image, sitk.Transform(), sitk.sitkNearestNeighbor)
 
-    left, right = split_hemispheres(brain)
+        regions = synthseg_module.segment_regions(seg)
+        structures = dict(regions)
+        structures["spinal_cord"] = _spinal_cord_from_synthseg(
+            image, head_mask, regions["brainstem"].mask, brain
+        )
+        left = regions["cerebral_left"].mask
+        right = regions["cerebral_right"].mask
+        extra_structures = {
+            key: structures[key]
+            for key in (
+                "ventricles",
+                "csf",
+                "thalamus",
+                "caudate",
+                "putamen",
+                "pallidum",
+                "hippocampus",
+                "amygdala",
+                "accumbens",
+                "ventral_dc",
+            )
+        }
+        method = "synthstrip+synthseg"
+    else:
+        structures = segment_anatomical_structures(image, brain, head_mask)
+        left, right = split_hemispheres(brain)
+        extra_structures = {}
+        method = "synthstrip"
+
+    warnings.extend(_structure_warnings(structures))
 
     return BrainResult(
         brain_mask=brain,
@@ -480,7 +532,7 @@ def segment_brain_automatic(
         spinal_cord=structures["spinal_cord"].mask,
         cerebrum=structures["cerebrum"].mask,
         confidence=0.9 if voxels >= 2000 else 0.3,
-        method="synthstrip",
+        method=method,
         warnings=warnings,
         neck_analysis=neck_analysis,
         transition=analyze_brainstem_cord_transition(
@@ -489,12 +541,59 @@ def segment_brain_automatic(
             image,
         ),
         structure_status={key: value.status.value for key, value in structures.items()},
+        structures=extra_structures,
         backend_version=info.version,
         parameters={
             "backend": "SynthStrip",
             "version": info.version,
             **run.to_dict(),
         },
+    )
+
+
+def _spinal_cord_from_synthseg(
+    image: sitk.Image,
+    head_mask: sitk.Image | None,
+    brainstem_mask: sitk.Image | None,
+    brain_mask: sitk.Image,
+) -> AnatomicalStructure:
+    """Locate the spinal cord with the geometric detector.
+
+    SynthSeg does not segment the spinal cord, so the cord is found with the
+    same geometric detector that the classic pipeline uses: it continues the
+    axis of the brain stem downwards through the spinal canal.
+    """
+    from .anatomy import _detect_spinal_cord, StructureStatus
+
+    unavailable = AnatomicalStructure(
+        key="spinal_cord",
+        label="Спинной мозг",
+        mask=None,
+        status=StructureStatus.UNAVAILABLE,
+        confidence=0.0,
+        notes="Спинной мозг не выделяется SynthSeg и не виден в данных",
+    )
+    if brainstem_mask is None or not sitk.GetArrayViewFromImage(brainstem_mask).any():
+        return unavailable
+
+    brain_array = sitk.GetArrayViewFromImage(brain_mask).astype(bool)
+    if not brain_array.any():
+        return unavailable
+    intensity = sitk.GetArrayViewFromImage(image)
+    csf_cut = float(np.percentile(intensity[brain_array], 5))
+
+    cord = _detect_spinal_cord(
+        image, head_mask, brainstem_mask, brain_mask, csf_cut
+    )
+    if not cord.found:
+        return unavailable
+    return AnatomicalStructure(
+        key="spinal_cord",
+        label="Спинной мозг",
+        mask=cord.mask,
+        status=StructureStatus.ESTIMATED,
+        confidence=0.45,
+        notes="Продолжение ствола мозга в спинномозговом канале",
     )
 
 
@@ -533,6 +632,7 @@ def segment_brain(
     threads: int = 0,
     memory_budget_bytes: int | None = None,
     conform_voxsize_mm: float = 0.0,
+    regions_backend: str = "geometric",
 ) -> BrainResult:
     """Extract the brain from a preprocessed head volume.
 
@@ -551,6 +651,9 @@ def segment_brain(
     conform_voxsize_mm:
         A resolution above zero forces the conform of the backend to that
         value; 0 lets the backend choose.
+    regions_backend:
+        ``"geometric"`` for the intensity/geometry heuristics or ``"synthseg"``
+        for the SynthSeg atlas-based backend (only used by the automatic mode).
     """
     if mode == MODE_AUTOMATIC:
         return segment_brain_automatic(
@@ -561,6 +664,7 @@ def segment_brain(
             threads=threads,
             memory_budget_bytes=memory_budget_bytes,
             conform_voxsize_mm=conform_voxsize_mm,
+            regions_backend=regions_backend,
         )
     if mode != MODE_LEGACY:
         raise ValueError(f"unknown brain extraction mode: {mode}")

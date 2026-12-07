@@ -66,7 +66,7 @@ DEFAULT_TIMEOUT_S = 3600.0
 #: The resolution of the grid the backend conforms the volume to before the
 #: inference.  The script hard-codes ``voxsize=1.0``, so the physical size of
 #: the head decides the size of the tensor and with it the peak memory.
-BACKEND_VOXSIZE_MM = 2.0
+BACKEND_VOXSIZE_MM = 1.0
 
 #: The tensor of the backend is rounded up to a multiple of this grid.
 BACKEND_GRID = 64
@@ -75,12 +75,26 @@ BACKEND_GRID = 64
 BACKEND_MIN_SHAPE = 192
 BACKEND_MAX_SHAPE = 320
 
-#: Peak memory of the inference per voxel of the tensor.
+#: Peak memory of the inference per voxel of the tensor, for a backend whose
+#: torch provides the oneDNN backend (``torch.backends.mkldnn``).
 #:
-#: The value was measured on the reference implementation: a tensor of
-#: 256^3 voxels needs about 3 GB.  It is deliberately generous, because the
-#: estimate is used to decide whether the inference can be started at all.
-PEAK_BYTES_PER_VOXEL = 192
+#: The value was measured on the reference implementation (Linux, oneDNN):
+#: a tensor of 256^3 voxels needs about 3 GB.  It is deliberately generous,
+#: because the estimate is used to decide whether the inference can be
+#: started at all.
+PEAK_BYTES_PER_VOXEL_ONEDNN = 192
+
+#: Peak memory of the inference without the oneDNN backend.
+#:
+#: The macOS wheels of torch do not ship oneDNN, so the 3D convolutions fall
+#: back to a naive implementation whose scratch buffers dominate the memory.
+#: Measured on Apple Silicon: 128^3 -> ~8.9 GB, 192^3 -> ~11.7 GB and
+#: 256^3 -> ~12 GB (the process is killed beyond that on a 16 GB machine).
+#: The estimate is therefore a fixed floor (the scratch of the full-resolution
+#: layers) plus a per-voxel term.  It is deliberately generous: an
+#: underestimated peak ends in the process being killed by the system.
+PEAK_FIXED_BYTES_NAIVE = 8_000_000_000
+PEAK_BYTES_PER_VOXEL_NAIVE = 600
 
 #: The steps of the fallback ladder of the backend.  Every step is a pair of
 #: the conform resolution and the smallest tensor the backend may build.
@@ -305,10 +319,20 @@ def predict_tensor_shape(
     return int(shape[0]), int(shape[1]), int(shape[2])
 
 
-def estimate_peak_bytes(tensor_shape: tuple[int, int, int]) -> int:
-    """The peak memory of the inference for a tensor of that shape."""
+def estimate_peak_bytes(
+    tensor_shape: tuple[int, int, int], *, one_dnn: bool = False
+) -> int:
+    """The peak memory of the inference for a tensor of that shape.
+
+    ``one_dnn`` selects the calibration of the backend.  With the oneDNN
+    backend the peak follows the number of the voxels.  Without it (the macOS
+    wheels of torch) the naive convolution fallback adds a large fixed floor,
+    so the estimate is the floor plus a per-voxel term and stays conservative.
+    """
     voxels = int(tensor_shape[0]) * int(tensor_shape[1]) * int(tensor_shape[2])
-    return voxels * PEAK_BYTES_PER_VOXEL
+    if one_dnn:
+        return voxels * PEAK_BYTES_PER_VOXEL_ONEDNN
+    return PEAK_FIXED_BYTES_NAIVE + voxels * PEAK_BYTES_PER_VOXEL_NAIVE
 
 
 def physical_memory_bytes() -> int | None:
@@ -432,12 +456,22 @@ def conform_steps(
     image: sitk.Image,
     budget_bytes: int | None = None,
     preferred_mm: float = 0.0,
+    *,
+    one_dnn: bool = False,
 ) -> list[ConformStep]:
     """The steps of the fallback ladder for a volume, from fine to coarse."""
     ladder = list(CONFORM_LADDER)
     if preferred_mm and preferred_mm > 0:
         forced = float(preferred_mm)
-        ladder = [(forced, 192)] + [
+        # The forced resolution keeps the tensor floor of the ladder for that
+        # resolution (2 mm and coarser lower it to 128): without that floor the
+        # backend would still build a tensor of 192^3 voxels and the coarser
+        # conform would not save any memory.
+        forced_min = next(
+            (min_shape for voxsize_mm, min_shape in CONFORM_LADDER if voxsize_mm == forced),
+            BACKEND_MIN_SHAPE,
+        )
+        ladder = [(forced, forced_min)] + [
             step for step in ladder if step[0] != forced
         ]
 
@@ -449,7 +483,7 @@ def conform_steps(
                 voxsize_mm=voxsize_mm,
                 min_shape=min_shape,
                 tensor_shape=shape,
-                peak_bytes=estimate_peak_bytes(shape),
+                peak_bytes=estimate_peak_bytes(shape, one_dnn=one_dnn),
             )
         )
     return steps
@@ -459,8 +493,10 @@ def choose_conform_level(
     image: sitk.Image,
     budget_bytes: int | None,
     preferred_mm: float = 0.0,
-) -> tuple[float, tuple[int, int, int], int]:
-    """The conform resolution the backend should use for a volume.
+    *,
+    one_dnn: bool = False,
+) -> ConformStep:
+    """The conform the backend should use for a volume.
 
     The native resolution of the backend (1 mm) is used whenever its tensor
     fits into the budget.  A coarser resolution reduces the number of the
@@ -468,22 +504,23 @@ def choose_conform_level(
     still fits is chosen.  A ``preferred_mm`` above zero forces a
     resolution.
 
-    The result is the resolution, the shape of the tensor and the estimated
-    peak memory of the inference.
+    The result carries the resolution, the smallest tensor the backend may
+    build at that resolution, the shape of the tensor and the estimated peak
+    memory of the inference.
     """
-    steps = conform_steps(image, budget_bytes, preferred_mm)
+    steps = conform_steps(image, budget_bytes, preferred_mm, one_dnn=one_dnn)
     if budget_bytes is None:
-        step = steps[0]
-        return step.voxsize_mm, step.tensor_shape, step.peak_bytes
+        return steps[0]
 
     for step in steps:
         if step.peak_bytes <= budget_bytes:
-            return step.voxsize_mm, step.tensor_shape, step.peak_bytes
+            return step
 
-    # Not a single step fits: the coarsest one is used and the caller is
-    # told how much memory the inference is going to need.
-    step = steps[-1]
-    return step.voxsize_mm, step.tensor_shape, step.peak_bytes
+    # Not a single step fits: the least memory is used.  When several steps
+    # share that minimum (for example a conform of 2 mm and of 3 mm both
+    # produce a tensor of 128^3 voxels), the finest resolution keeps the most
+    # accuracy, so it wins.
+    return min(steps, key=lambda s: (s.peak_bytes, s.voxsize_mm))
 
 
 def _patched_script(
@@ -637,7 +674,9 @@ def _interpreter_candidates(script: Path) -> list[str]:
 
 
 def _choose_python(
-    script: Path, requirements: set[str]
+    script: Path,
+    requirements: set[str],
+    override_env: str = SYNTHSTRIP_PYTHON_ENV,
 ) -> tuple[str | None, set[str]]:
     """The interpreter for the script and the modules it cannot provide.
 
@@ -645,11 +684,14 @@ def _choose_python(
     own shebang, because the shebang interpreter already provides the
     modules.  Otherwise the interpreter of the first candidate that provides
     them is returned.
+
+    ``override_env`` names the environment variable that holds the explicit
+    interpreter; SynthStrip and SynthSeg use their own.
     """
     if not requirements:
         return None, set()
 
-    override = os.environ.get(SYNTHSTRIP_PYTHON_ENV, "").strip()
+    override = os.environ.get(override_env, "").strip()
     shebang = _shebang_interpreter(script)
 
     if override:
@@ -673,7 +715,10 @@ def _choose_python(
     return None, set(requirements)
 
 
-def resolve_python(script: str | Path | None = None) -> str | None:
+def resolve_python(
+    script: str | Path | None = None,
+    override_env: str = SYNTHSTRIP_PYTHON_ENV,
+) -> str | None:
     """The interpreter that is able to run the backend script.
 
     ``None`` means that the script is started with its own shebang, which is
@@ -682,6 +727,9 @@ def resolve_python(script: str | Path | None = None) -> str | None:
     FreeSurfer starts with ``#!/usr/bin/env python3``, so it uses the Python
     of the environment of the application - and a virtual environment
     usually has no torch.
+
+    ``override_env`` names the environment variable that holds the explicit
+    interpreter; SynthStrip and SynthSeg use their own.
     """
     if script is None:
         resolved = _resolve_executable()
@@ -694,11 +742,11 @@ def resolve_python(script: str | Path | None = None) -> str | None:
     if not requirements:
         return None
 
-    override = os.environ.get(SYNTHSTRIP_PYTHON_ENV, "").strip()
+    override = os.environ.get(override_env, "").strip()
     shebang = _shebang_interpreter(path)
     key = (str(path), shebang or "", override, tuple(sorted(requirements)))
     if key not in _PYTHON_CACHE:
-        _PYTHON_CACHE[key] = _choose_python(path, requirements)
+        _PYTHON_CACHE[key] = _choose_python(path, requirements, override_env=override_env)
     return _PYTHON_CACHE[key][0]
 
 
@@ -706,6 +754,35 @@ def _missing_from_traceback(text: str) -> str | None:
     """The module that the traceback of the backend complains about."""
     match = re.search(r"No module named '([^']+)'", text)
     return match.group(1) if match else None
+
+
+def _interpreter_has_onednn(python: str | None) -> bool:
+    """Whether the torch of an interpreter provides the oneDNN backend.
+
+    The oneDNN backend (``torch.backends.mkldnn``) makes the 3D convolutions
+    of the model memory-efficient; without it the naive fallback needs
+    several times more memory.  The peak memory is therefore estimated per
+    regime.  The check is one short subprocess call; the result is cheap and
+    safe to cache, but the interpreter is only resolved once per run anyway.
+    """
+    if not python:
+        return False
+    code = (
+        "import torch;"
+        "backend = getattr(torch.backends, 'mkldnn', None);"
+        "print('1' if backend is not None and backend.is_available() else '0')"
+    )
+    try:
+        completed = subprocess.run(
+            [python, "-c", code],
+            capture_output=True,
+            text=True,
+            timeout=30.0,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return (completed.stdout or "").strip() == "1"
 
 
 def detect_synthstrip() -> SynthStripInfo:
@@ -907,18 +984,28 @@ def run_synthstrip_ex(
         model = without_csf
     pass_model = model is not None
 
-    # The size of the tensor of the inference decides its peak memory, so it
-    # is calculated before the backend is started.  A coarser conform reduces
-    # it; the backend itself always uses a grid of 1 mm.
-    level, tensor_shape, peak = choose_conform_level(
-        image, memory_budget_bytes, preferred_mm=conform_voxsize_mm
-    )
-
     # The script of FreeSurfer starts with ``#!/usr/bin/env python3`` and
     # therefore uses the Python of the environment of the application.  When
     # that interpreter cannot provide the modules of the backend (torch,
     # surfa), the script is started with an interpreter that can.
     python = resolve_python(resolved)
+
+    # Whether the torch of that interpreter has oneDNN decides how much memory
+    # the inference needs: without it the naive convolution fallback of the
+    # macOS wheels needs several times more.  The estimate is calibrated per
+    # regime, so it has to be known before the conform level is chosen.
+    interpreter = python or _shebang_interpreter(resolved)
+    one_dnn = _interpreter_has_onednn(interpreter)
+
+    # The size of the tensor of the inference decides its peak memory, so it
+    # is calculated before the backend is started.  A coarser conform reduces
+    # it; the backend itself always uses a grid of 1 mm.
+    conform = choose_conform_level(
+        image, memory_budget_bytes, preferred_mm=conform_voxsize_mm, one_dnn=one_dnn
+    )
+    level = conform.voxsize_mm
+    tensor_shape = conform.tensor_shape
+    peak = conform.peak_bytes
 
     with tempfile.TemporaryDirectory(prefix="neuromap3d-synthstrip-") as tmp:
         directory = Path(tmp)
@@ -928,7 +1015,9 @@ def run_synthstrip_ex(
         backend = resolved
         patched = False
         if level > BACKEND_VOXSIZE_MM:
-            patched_backend = _patched_script(resolved, level, directory)
+            patched_backend = _patched_script(
+                resolved, level, conform.min_shape, directory
+            )
             if patched_backend is not None:
                 backend = patched_backend
                 patched = True

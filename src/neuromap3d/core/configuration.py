@@ -43,6 +43,13 @@ class ProcessingConfig:
     #: classical morphological algorithm of NeuroMap 3D.  The absence of the
     #: backend is never replaced silently by the other algorithm.
     brain_extraction_mode: str = "automatic"
+    #: How the brain regions (grey/white matter, cerebellum, brain stem and the
+    #: deep structures) are derived from the brain mask: ``"geometric"`` uses
+    #: the intensity and geometry heuristics, ``"synthseg"`` the FreeSurfer
+    #: SynthSeg atlas-based backend.  SynthSeg is contrast-agnostic and does not
+    #: need the brain mask; its absence is reported and never replaced silently.
+    brain_regions_mode: str = "geometric"
+    skull_mode: str = "automatic"  # automatic | charm | charm_head | freesurfer_charm
     #: Number of CPU threads of the SynthStrip inference.  ``0`` leaves the
     #: choice to the backend (all available cores).  The threads influence the
     #: speed of the inference, not its peak memory.
@@ -61,6 +68,7 @@ class ProcessingConfig:
     neck_confidence_threshold: float = 0.70
     #: Remove the neck from the external surface of the head.
     cut_neck_from_head: bool = True
+    freesurfer_classic: bool = False
     use_freesurfer: bool = False
     freesurfer_subjects_dir: str = ""
 

@@ -69,36 +69,47 @@ def test_the_peak_memory_follows_the_tensor() -> None:
     small = estimate_peak_bytes((128, 128, 128))
     large = estimate_peak_bytes((256, 256, 256))
 
-    assert large > small * 7
-    assert 1.0 < large / (1024**3) < 8.0
+    assert large > small
+
+    # With the oneDNN backend the peak follows the number of the voxels, and a
+    # tensor of 256^3 stays within a few gigabytes.
+    onednn_small = estimate_peak_bytes((128, 128, 128), one_dnn=True)
+    onednn_large = estimate_peak_bytes((256, 256, 256), one_dnn=True)
+    assert onednn_large > onednn_small * 7
+    assert 1.0 < onednn_large / (1024**3) < 8.0
+
+    # Without oneDNN the naive convolution fallback is estimated more
+    # conservatively: it always costs at least the fixed floor of the forward
+    # pass, so a small tensor is no longer assumed to be cheap.
+    assert small > onednn_small
+    assert large > onednn_large
 
 
 def test_a_small_budget_leads_to_a_coarser_conform() -> None:
     """When the tensor does not fit, the conform has to become coarser."""
     image = make_phantom_image()
 
-    native, native_shape, native_peak = synthstrip.choose_conform_level(image, None)
-    assert native == 1.0
-    assert native_peak == estimate_peak_bytes(native_shape)
+    native = synthstrip.choose_conform_level(image, None)
+    assert native.voxsize_mm == 1.0
+    assert native.peak_bytes == estimate_peak_bytes(native.tensor_shape)
 
-    coarse, coarse_shape, coarse_peak = synthstrip.choose_conform_level(
-        image, int(native_peak * 0.5)
-    )
+    coarse = synthstrip.choose_conform_level(image, int(native.peak_bytes * 0.5))
 
-    assert coarse > native
-    assert coarse_peak < native_peak
-    assert coarse_shape[0] <= native_shape[0]
+    assert coarse.voxsize_mm > native.voxsize_mm
+    assert coarse.peak_bytes < native.peak_bytes
+    assert coarse.tensor_shape[0] <= native.tensor_shape[0]
 
 
 def test_a_forced_resolution_is_honoured() -> None:
     """A configured resolution wins over the automatic choice."""
     image = make_phantom_image()
 
-    level, _, _ = synthstrip.choose_conform_level(
-        image, int(1e12), preferred_mm=2.0
-    )
+    level = synthstrip.choose_conform_level(image, int(1e12), preferred_mm=2.0)
 
-    assert level == 2.0
+    assert level.voxsize_mm == 2.0
+    # A forced 2 mm conform lowers the tensor floor as well, otherwise the
+    # backend would still build a tensor of 192^3 voxels.
+    assert level.min_shape == 128
 
 
 def test_the_backend_script_is_patched_and_the_original_is_kept(
@@ -109,14 +120,17 @@ def test_the_backend_script_is_patched_and_the_original_is_kept(
     script.write_text(
         "#!/usr/bin/env python3\n"
         "conformed = frame.conform(voxsize=1.0, dtype='float32')\n"
+        "target_shape = np.clip(np.ceil(np.array(conformed.shape[:3]) / 64)"
+        ".astype(int) * 64, 192, 320)\n"
     )
     original = script.read_text()
 
-    patched = synthstrip._patched_script(script, 2.0, tmp_path)
+    patched = synthstrip._patched_script(script, 2.0, 128, tmp_path)
 
     assert patched is not None
     assert patched != script
     assert "voxsize=2.0" in patched.read_text()
+    assert "128, 320" in patched.read_text()
     # The file of the installation is never changed.
     assert script.read_text() == original
 
@@ -126,7 +140,7 @@ def test_a_script_without_the_expected_call_is_not_patched(tmp_path: Path) -> No
     script = tmp_path / "mri_synthstrip"
     script.write_text("#!/usr/bin/env python3\nprint('hello')\n")
 
-    assert synthstrip._patched_script(script, 2.0, tmp_path) is None
+    assert synthstrip._patched_script(script, 2.0, 128, tmp_path) is None
 
 
 def test_the_run_reports_the_memory_and_the_resolution(

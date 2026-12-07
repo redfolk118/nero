@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QLabel,
     QPushButton,
     QSlider,
+    QStyle,
     QVBoxLayout,
     QWidget,
 )
@@ -77,7 +78,7 @@ class MaskSliceView(QWidget):
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
-        self.setMinimumSize(220, 220)
+        self.setMinimumSize(160, 160)
         self._image: np.ndarray | None = None
         self._caption = ""
         self._cut_position: float | None = None
@@ -173,7 +174,12 @@ class SegmentationReviewDialog(QDialog):
     ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Проверка сегментации на МРТ")
-        self.resize(1040, 740)
+        available = self.screen().availableGeometry()
+        title_height = self.style().pixelMetric(QStyle.PixelMetric.PM_TitleBarHeight)
+        self.resize(
+            min(1040, available.width() - 16),
+            min(740, available.height() - title_height - 16),
+        )
 
         self._image = image
         self._masks = masks
@@ -208,15 +214,18 @@ class SegmentationReviewDialog(QDialog):
         self.cut_label = QLabel("—")
         self.cut_label.setMinimumWidth(190)
         controls.addWidget(self.cut_label)
+        layout.addLayout(controls)
 
+        buttons = QHBoxLayout()
+        buttons.addStretch(1)
         apply_button = QPushButton("Применить границу")
         apply_button.clicked.connect(self._on_apply)
-        controls.addWidget(apply_button)
+        buttons.addWidget(apply_button)
 
         close_button = QPushButton("Закрыть")
         close_button.clicked.connect(self.reject)
-        controls.addWidget(close_button)
-        layout.addLayout(controls)
+        buttons.addWidget(close_button)
+        layout.addLayout(buttons)
 
         self._refresh_views()
 

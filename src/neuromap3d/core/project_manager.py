@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import uuid
 import zipfile
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from .project import PROJECT_SUFFIX, Project
 
 __all__ = [
@@ -131,6 +132,8 @@ def _write_payloads(archive: zipfile.ZipFile, project: Project) -> None:
         source = Path(source)
         if source.exists():
             archive.write(source, f"meshes/{key}")
+    for key, source in project.anatomy_payloads.items():
+        archive.write(source, f"anatomy/{key}")
 
 
 def read_project_archive(source: Path) -> Project:
@@ -150,21 +153,48 @@ def read_project_archive(source: Path) -> Project:
         volumes: dict[str, str] = {}
         meshes: dict[str, str] = {}
         cache = project_cache_dir(project)
+        segmentation = project.settings.get("segmentation") or {}
+        algorithm = segmentation.get("algorithm")
+        whole_charm = algorithm == "charm"
+        combined = algorithm == "freesurfer_charm"
+        mask_keys = {structure.mask_key for structure in project.structures if structure.mask_key}
         for member in archive.namelist():
             if member.startswith("volumes/"):
                 name = Path(member).name
-                target = cache / "volumes" / name
+                if combined:
+                    target = cache / "anatomy-display/masks" / f"{name}.nii.gz"
+                elif name == "skull" or name in mask_keys or whole_charm:
+                    target = cache / "masks" / f"{name}.nii.gz"
+                else:
+                    target = cache / "volumes" / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as src, open(target, "wb") as dst:
-                    dst.write(src.read())
+                    shutil.copyfileobj(src, dst)
                 volumes[name] = str(target)
             elif member.startswith("meshes/"):
                 name = Path(member).name
                 target = cache / "meshes" / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 with archive.open(member) as src, open(target, "wb") as dst:
-                    dst.write(src.read())
+                    shutil.copyfileobj(src, dst)
                 meshes[name] = str(target)
+            elif member.startswith("anatomy/") and not member.endswith("/"):
+                relative = PurePosixPath(member.removeprefix("anatomy/"))
+                root = (cache / "anatomy").resolve()
+                target = root.joinpath(*relative.parts)
+                if (relative.is_absolute() or "\\" in str(relative)
+                        or not relative.parts or ".." in relative.parts
+                        or not target.resolve().is_relative_to(root)):
+                    raise ValueError(f"Недопустимый путь результата анатомии: {member}")
+                target.parent.mkdir(parents=True, exist_ok=True)
+                scratch = target.with_name(f".{target.name}.{uuid.uuid4().hex}.tmp")
+                try:
+                    with archive.open(member) as src, scratch.open("wb") as dst:
+                        shutil.copyfileobj(src, dst)
+                    os.replace(scratch, target)
+                finally:
+                    scratch.unlink(missing_ok=True)
+                project.anatomy_payloads[relative.as_posix()] = str(target)
 
     project._volume_payloads = volumes  # type: ignore[attr-defined]
     project._mesh_payloads = meshes  # type: ignore[attr-defined]

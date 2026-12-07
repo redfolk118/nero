@@ -9,7 +9,7 @@ from __future__ import annotations
 import numpy as np
 import SimpleITK as sitk
 
-__all__ = ["otsu_threshold_array", "otsu_threshold_image"]
+__all__ = ["otsu_threshold_array", "otsu_threshold_image", "minimum_intensity_mask"]
 
 
 def otsu_threshold_array(
@@ -58,3 +58,13 @@ def otsu_threshold_image(
 ) -> float:
     """Otsu threshold of a SimpleITK image (optionally within a mask)."""
     return otsu_threshold_array(sitk.GetArrayViewFromImage(image), mask=mask)
+
+
+def minimum_intensity_mask(image: sitk.Image, threshold: float) -> sitk.Image:
+    """Make a binary mask without converting infinity to an integer threshold."""
+    data = sitk.GetArrayViewFromImage(image)
+    if not np.issubdtype(data.dtype, np.integer):
+        return sitk.BinaryThreshold(image, threshold, float("inf"), 1, 0)
+    mask = sitk.GetImageFromArray((data >= threshold).astype(np.uint8))
+    mask.CopyInformation(image)
+    return mask

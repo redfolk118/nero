@@ -1,9 +1,4 @@
-"""Anatomical slice planes (axial, coronal, sagittal).
-
-The planes are displayed directly in the 3D scene, so the user always sees
-where the slice is located on the model.  The slices are cut from the
-preprocessed volume and coloured by intensity.
-"""
+"""Anatomical slices in the shared physical LPS frame."""
 
 from __future__ import annotations
 
@@ -14,9 +9,11 @@ import SimpleITK as sitk
 import vtk
 from vtk.util import numpy_support
 
+from .slice_overlay import SliceOverlay
+
 __all__ = ["SliceController", "PLANE_NORMALS"]
 
-#: Normals of the anatomical planes in the RAS convention.
+#: Normals of the anatomical planes in the LPS scene.
 PLANE_NORMALS = {
     "axial": (0.0, 0.0, 1.0),
     "coronal": (0.0, 1.0, 0.0),
@@ -24,10 +21,20 @@ PLANE_NORMALS = {
 }
 
 
+PLANE_AXES = {"axial": 2, "coronal": 1, "sagittal": 0}
+
+
 def _axis_aligned_image(image: sitk.Image) -> sitk.Image:
-    """Resample a volume into an axis aligned RAS grid (geometry preserved)."""
-    spacing = np.asarray(image.GetSpacing(), dtype=float)
+    """Resample a volume into an axis aligned LPS grid (geometry preserved)."""
+    if image.GetDirection() == (1, 0, 0, 0, 1, 0, 0, 0, 1):
+        return image
+
+    image = sitk.DICOMOrient(image, "LPS")
     direction = np.asarray(image.GetDirection(), dtype=float).reshape(3, 3)
+    if np.array_equal(direction, np.eye(3)):
+        return image
+
+    spacing = np.asarray(image.GetSpacing(), dtype=float)
     origin = np.asarray(image.GetOrigin(), dtype=float)
     size = np.asarray(image.GetSize(), dtype=int)
 
@@ -55,21 +62,8 @@ def _axis_aligned_image(image: sitk.Image) -> sitk.Image:
     return resampler.Execute(image)
 
 
-def _sitk_to_vtk(image: sitk.Image) -> vtk.vtkImageData:
-    """Convert an axis aligned SimpleITK image into ``vtkImageData``."""
-    array = sitk.GetArrayFromImage(image).astype(np.float32)
-    z, y, x = array.shape
-
-    data = vtk.vtkImageData()
-    data.SetDimensions(x, y, z)
-    data.AllocateScalars(vtk.VTK_FLOAT, 1)
-    scalars = data.GetPointData().GetScalars()
-    # SimpleITK arrays are [z, y, x] in C order, i.e. x varies fastest,
-    # which is exactly the memory layout expected by VTK.
-    numpy_support.vtk_to_numpy(scalars)[:] = array.ravel()
-    data.SetSpacing(*[float(v) for v in image.GetSpacing()])
-    data.SetOrigin(*[float(v) for v in image.GetOrigin()])
-    return data
+def prepare_slices(image, maps=None, structures=()) -> SliceOverlay:
+    return SliceOverlay(_axis_aligned_image(image), maps or {}, structures)
 
 
 @dataclass
@@ -79,111 +73,123 @@ class SliceController:
     renderer: vtk.vtkRenderer
 
     def __post_init__(self) -> None:
-        self._actors: dict[str, vtk.vtkActor] = {}
-        self._planes: dict[str, vtk.vtkPlane] = {}
-        self._cutters: dict[str, vtk.vtkCutter] = {}
-        self._volume: vtk.vtkImageData | None = None
+        self._overlays: dict[str, vtk.vtkImageActor] = {}
+        self._overlay: SliceOverlay | None = None
         self._axis_aligned: sitk.Image | None = None
-        self._positions: dict[str, float] = {"axial": 0.0, "coronal": 0.0, "sagittal": 0.0}
-        self._ranges: dict[str, tuple[float, float]] = {
-            "axial": (-1.0, 1.0),
-            "coronal": (-1.0, 1.0),
-            "sagittal": (-1.0, 1.0),
-        }
+        self._positions = dict.fromkeys(PLANE_AXES, 0.0)
 
     # -- volume ----------------------------------------------------------
-    def set_volume(self, image: sitk.Image | None) -> None:
+    def set_volume(self, image: sitk.Image | None, maps=None, structures=()) -> None:
         """Set the volume the slices are cut from."""
-        self._axis_aligned = None if image is None else _axis_aligned_image(image)
-        self._volume = None if image is None else _sitk_to_vtk(self._axis_aligned)
+        overlay = prepare_slices(image, maps, structures) if image is not None else None
+        self.set_overlay(overlay)
 
-        if self._axis_aligned is not None:
-            origin = np.asarray(self._axis_aligned.GetOrigin(), dtype=float)
-            spacing = np.asarray(self._axis_aligned.GetSpacing(), dtype=float)
-            size = np.asarray(self._axis_aligned.GetSize(), dtype=int)
-            maximum = origin + spacing * (size - 1)
-            for plane, axis in (("axial", 2), ("coronal", 1), ("sagittal", 0)):
-                self._ranges[plane] = (float(origin[axis]), float(maximum[axis]))
-                self._positions[plane] = 0.5 * (origin[axis] + maximum[axis])
-                if plane in self._planes:
-                    self._apply_position(plane)
+    def set_overlay(self, overlay: SliceOverlay | None) -> None:
+        visible = {plane: self.is_visible(plane) for plane in self._overlays}
+        for actor in self._overlays.values():
+            self.renderer.RemoveActor(actor)
+        self._overlays.clear()
+        self._overlay = overlay
+        self._axis_aligned = overlay.reference if overlay is not None else None
+        for plane in PLANE_AXES:
+            low, high = self.range(plane)
+            self._positions[plane] = (low + high) / 2
+            if visible.get(plane):
+                self.set_plane(plane)
+
+    @property
+    def overlay(self) -> SliceOverlay | None:
+        return self._overlay
+
+    def index(self, plane: str, position: float | None = None) -> int:
+        axis = PLANE_AXES[plane]
+        image = self._axis_aligned
+        if position is None:
+            position = self.position(plane)
+        index = round((position - image.GetOrigin()[axis]) / image.GetSpacing()[axis])
+        return int(np.clip(index, 0, image.GetSize()[axis] - 1))
+
+    def point_index(self, point) -> tuple[int, int, int] | None:
+        image = self._axis_aligned
+        if image is None:
+            return None
+        index = image.TransformPhysicalPointToIndex(tuple(float(v) for v in point))
+        if all(0 <= i < n for i, n in zip(index, image.GetSize())):
+            return index
+        return None
+
+    def image_data(self, plane: str, position: float, **options) -> vtk.vtkImageData:
+        axis = PLANE_AXES[plane]
+        index = self.index(plane, position)
+        origin = np.array(self._axis_aligned.GetOrigin())
+        spacing = self._axis_aligned.GetSpacing()
+        origin[axis] += index * spacing[axis]
+        pixels = self._overlay.colors(axis, index, **options)
+        data = vtk.vtkImageData()
+        data.SetDimensions(*reversed(pixels.shape[:3]))
+        data.SetOrigin(*origin)
+        data.SetSpacing(*spacing)
+        scalars = numpy_support.numpy_to_vtk(pixels.reshape(-1, pixels.shape[-1]), deep=True)
+        data.GetPointData().SetScalars(scalars)
+        return data
 
     # -- planes ----------------------------------------------------------
     def set_plane(self, plane: str, visible: bool = True) -> None:
         """Show or hide one of the slice planes."""
         if plane not in PLANE_NORMALS:
             raise ValueError(f"unknown plane: {plane}")
-        if self._volume is None:
+        if self._overlay is None:
             return
 
-        actor = self._actors.get(plane)
+        actor = self._overlays.get(plane)
         if actor is None:
-            cutter = vtk.vtkCutter()
-            cutter.SetInputData(self._volume)
-            cutter.SetValue(0, 0.5)
-
-            plane_obj = vtk.vtkPlane()
-            plane_obj.SetNormal(*PLANE_NORMALS[plane])
-            cutter.SetCutFunction(plane_obj)
-
-            mapper = vtk.vtkPolyDataMapper()
-            mapper.SetInputConnection(cutter.GetOutputPort())
-            mapper.ScalarVisibilityOn()
-            mapper.SetLookupTable(self._lookup_table())
-
-            actor = vtk.vtkActor()
-            actor.SetMapper(mapper)
-            actor.GetProperty().SetOpacity(0.85)
+            if not visible:
+                return
+            actor = vtk.vtkImageActor()
+            actor.InterpolateOff()
             actor.SetPickable(False)
-
-            self._actors[plane] = actor
-            self._planes[plane] = plane_obj
-            self._cutters[plane] = cutter
+            self._overlays[plane] = actor
             self.renderer.AddActor(actor)
-
-        actor.SetVisibility(bool(visible))
-        self._apply_position(plane)
+        actor.SetVisibility(visible)
+        self._update_overlay(plane)
 
     def hide_all(self) -> None:
-        for actor in self._actors.values():
+        for actor in self._overlays.values():
             actor.SetVisibility(False)
 
-    def _lookup_table(self) -> vtk.vtkLookupTable:
-        table = vtk.vtkLookupTable()
-        table.SetNumberOfTableValues(256)
-        table.SetRange(0.0, 1.0)
-        table.SetHueRange(0.0, 0.0)
-        table.SetSaturationRange(0.0, 0.0)
-        table.SetValueRange(0.05, 1.0)
-        table.Build()
-        return table
+    def refresh_overlays(self) -> None:
+        for plane in self._overlays:
+            self._update_overlay(plane)
 
-    def _apply_position(self, plane: str) -> None:
-        plane_obj = self._planes.get(plane)
-        if plane_obj is None:
-            return
-        normal = np.asarray(PLANE_NORMALS[plane], dtype=float)
-        position = self._positions[plane]
-        origin = normal * position
-        plane_obj.SetOrigin(*origin)
-        plane_obj.SetNormal(*normal)
+    def _update_overlay(self, plane: str) -> None:
+        actor = self._overlays.get(plane)
+        if actor is not None and actor.GetVisibility():
+            data = self.image_data(plane, self.position(plane))
+            actor.SetInputData(data)
+            actor.SetDisplayExtent(*data.GetExtent())
 
     # -- interaction -----------------------------------------------------
     def set_position(self, plane: str, value: float) -> float:
         """Move a slice plane (millimetres along its normal)."""
         if plane not in PLANE_NORMALS:
             raise ValueError(f"unknown plane: {plane}")
-        low, high = self._ranges[plane]
+        low, high = self.range(plane)
         self._positions[plane] = float(min(max(value, low), high))
-        self._apply_position(plane)
+        if plane in self._overlays:
+            self._update_overlay(plane)
         return self._positions[plane]
 
     def position(self, plane: str) -> float:
         return self._positions[plane]
 
     def range(self, plane: str) -> tuple[float, float]:
-        return self._ranges[plane]
+        image = self._axis_aligned
+        if image is None:
+            return 0.0, 0.0
+        axis = PLANE_AXES[plane]
+        low = image.GetOrigin()[axis]
+        return low, low + (image.GetSize()[axis] - 1) * image.GetSpacing()[axis]
 
     def is_visible(self, plane: str) -> bool:
-        actor = self._actors.get(plane)
+        actor = self._overlays.get(plane)
         return bool(actor and actor.GetVisibility())

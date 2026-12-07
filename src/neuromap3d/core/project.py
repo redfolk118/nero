@@ -13,10 +13,9 @@ A NeuroMap 3D project is a single archive file with the extension
 ``meshes/*.npz``
     Triangular surfaces (vertices/faces) produced by the reconstruction
     stage.
-
-The archive is self-contained: opening it on another machine reproduces the
-complete state of the project.  Source medical data is never modified - the
-project only stores a reference to it.
+``anatomy/``
+    For combined models, the original T1, native backend files, and
+    derived annotations, spatial transforms and logs.
 """
 
 from __future__ import annotations
@@ -55,6 +54,7 @@ class StructureKind(str, Enum):
 
     SKIN = "skin"
     SKULL = "skull"
+    BRAIN = "brain"
     DURA = "dura"
     ARACHNOID = "arachnoid"
     PIA = "pia"
@@ -67,12 +67,23 @@ class StructureKind(str, Enum):
     SPINAL_CORD = "spinal_cord"
     VENTRICLES = "ventricles"
     CSF = "csf"
+    THALAMUS = "thalamus"
+    CAUDATE = "caudate"
+    PUTAMEN = "putamen"
+    PALLIDUM = "pallidum"
+    HIPPOCAMPUS = "hippocampus"
+    AMYGDALA = "amygdala"
+    ACCUMBENS = "accumbens"
+    VENTRAL_DC = "ventral_dc"
+    ANATOMICAL_REGION = "anatomical_region"
+    CORTICAL_SURFACE = "cortical_surface"
 
     @property
     def label(self) -> str:
         return {
             StructureKind.SKIN: "Кожа / наружная поверхность головы",
             StructureKind.SKULL: "Череп",
+            StructureKind.BRAIN: "Головной мозг",
             StructureKind.DURA: "Твёрдая мозговая оболочка",
             StructureKind.ARACHNOID: "Паутинная оболочка",
             StructureKind.PIA: "Мягкая мозговая оболочка",
@@ -85,6 +96,16 @@ class StructureKind(str, Enum):
             StructureKind.SPINAL_CORD: "Спинной мозг",
             StructureKind.VENTRICLES: "Желудочковая система",
             StructureKind.CSF: "Спинномозговая жидкость",
+            StructureKind.THALAMUS: "Таламус",
+            StructureKind.CAUDATE: "Хвостатое ядро",
+            StructureKind.PUTAMEN: "Скорлупа",
+            StructureKind.PALLIDUM: "Бледный шар",
+            StructureKind.HIPPOCAMPUS: "Гиппокамп",
+            StructureKind.AMYGDALA: "Миндалина",
+            StructureKind.ACCUMBENS: "Прилежащее ядро",
+            StructureKind.ANATOMICAL_REGION: "Анатомическая область",
+            StructureKind.CORTICAL_SURFACE: "Кортикальная поверхность",
+            StructureKind.VENTRAL_DC: "Вентральный промежуточный мозг",
         }[self]
 
 
@@ -104,10 +125,12 @@ class Structure:
     #: Provenance of the structure: ``actual`` (derived from the image
     #: data), ``estimated`` (geometric approximation) or ``unavailable``.
     status: str = "actual"
+    display_name: str | None = None
+    label_value: int | None = None
 
     @property
     def label(self) -> str:
-        return self.kind.label
+        return self.display_name or self.kind.label
 
     @property
     def is_estimated(self) -> bool:
@@ -127,6 +150,8 @@ class Structure:
             "confidence": self.confidence,
             "notes": self.notes,
             "status": self.status,
+            "display_name": self.display_name,
+            "label_value": self.label_value,
         }
 
     @classmethod
@@ -142,6 +167,8 @@ class Structure:
             confidence=data.get("confidence"),
             notes=data.get("notes", ""),
             status=data.get("status", "actual"),
+            display_name=data.get("display_name"),
+            label_value=data.get("label_value"),
         )
 
 
@@ -308,6 +335,7 @@ class Project:
     #: depend on the name of the file: saving a project under a new name would
     #: otherwise move the cache and orphan the imported volume.
     cache_id: str = ""
+    anatomy_payloads: dict[str, str] = field(default_factory=dict, repr=False)
 
     # -- convenience ----------------------------------------------------
     def __post_init__(self) -> None:

@@ -175,8 +175,11 @@ class Surface:
         points = vtk.vtkPoints()
         points.SetData(numpy_support.numpy_to_vtk(self.vertices, deep=True))
         cells = vtk.vtkCellArray()
-        for face in self.faces:
-            cells.InsertNextCell(3, [int(i) for i in face])
+        offsets = np.arange(0, 3 * len(self.faces) + 1, 3, dtype=np.int64)
+        cells.SetData(
+            numpy_support.numpy_to_vtkIdTypeArray(offsets, deep=True),
+            numpy_support.numpy_to_vtkIdTypeArray(self.faces.ravel().astype(np.int64), deep=True),
+        )
         poly = vtk.vtkPolyData()
         poly.SetPoints(points)
         poly.SetPolys(cells)

@@ -485,8 +485,7 @@ def validate_mask(
         result.issues.append(
             MaskIssue(
                 "manual_review",
-                "Структура получена расчётным путём - граница требует проверки "
-                "пользователем",
+                "Граница структуры требует проверки на исходных срезах.",
                 severity="warning",
             )
         )

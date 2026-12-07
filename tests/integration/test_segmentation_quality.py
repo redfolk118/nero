@@ -416,13 +416,16 @@ def test_the_physical_coordinates_survive_the_preprocessing() -> None:
     """Every step of the pipeline has to preserve the physical geometry."""
     from neuromap3d.mri.preprocessing import preprocess
 
-    image = make_phantom_image()
+    image = sitk.Cast(make_phantom_image() * 1000, sitk.sitkInt16)
     from neuromap3d.core.configuration import ProcessingConfig
 
     config = ProcessingConfig()
     config.denoise = True
     config.bias_field_iterations = 2
-    processed = preprocess(image, config).image
+    result = preprocess(image, config)
+    processed = result.image
+    assert any(record.name.endswith("(N4)") for record in result.records)
+    assert not result.warnings
 
     assert processed.GetSize() == image.GetSize()
     assert np.allclose(processed.GetSpacing(), image.GetSpacing())

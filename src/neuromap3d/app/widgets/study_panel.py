@@ -9,6 +9,7 @@ from PySide6.QtWidgets import (
     QGroupBox,
     QLabel,
     QPushButton,
+    QPlainTextEdit,
     QProgressBar,
     QTextEdit,
     QVBoxLayout,
@@ -37,23 +38,29 @@ class StudyPanel(QWidget):
         # -- project ------------------------------------------------------
         info_box = QGroupBox("Информация о проекте")
         info_layout = QFormLayout(info_box)
+        info_layout.setRowWrapPolicy(QFormLayout.RowWrapPolicy.WrapLongRows)
         self.project_name = QLabel("—")
         self.patient_id = QLabel("—")
         self.study_date = QLabel("—")
         self.series_count = QLabel("0")
         self.coordinate_system = QLabel("не построена")
-        self.coordinate_system.setWordWrap(True)
+        for value in (self.project_name, self.patient_id, self.study_date, self.coordinate_system):
+            value.setWordWrap(True)
         info_layout.addRow("Проект:", self.project_name)
         info_layout.addRow("ID пациента:", self.patient_id)
-        info_layout.addRow("Дата исследования:", self.study_date)
+        info_layout.addRow("Дата:", self.study_date)
         info_layout.addRow("Серий:", self.series_count)
-        info_layout.addRow("Система координат:", self.coordinate_system)
+        info_layout.addRow("Координаты:", self.coordinate_system)
         layout.addWidget(info_box)
 
         # -- series -------------------------------------------------------
         series_box = QGroupBox("Загруженные исследования")
         series_layout = QVBoxLayout(series_box)
         self.series_combo = QComboBox()
+        self.series_combo.setSizeAdjustPolicy(
+            QComboBox.SizeAdjustPolicy.AdjustToMinimumContentsLengthWithIcon
+        )
+        self.series_combo.setMinimumContentsLength(16)
         self.series_combo.currentTextChanged.connect(self._on_series_changed)
         series_layout.addWidget(self.series_combo)
         self.import_button = QPushButton("Импорт МРТ…")
@@ -90,6 +97,17 @@ class StudyPanel(QWidget):
         self.status_label = QLabel("Готово")
         self.status_label.setWordWrap(True)
         process_layout.addWidget(self.status_label)
+        self.log_button = QPushButton("Журнал обработки")
+        self.log_button.setCheckable(True)
+        self.log_button.hide()
+        self.processing_log = QPlainTextEdit()
+        self.processing_log.setReadOnly(True)
+        self.processing_log.setMaximumBlockCount(2000)
+        self.processing_log.setMaximumHeight(160)
+        self.processing_log.hide()
+        self.log_button.toggled.connect(self.processing_log.setVisible)
+        process_layout.addWidget(self.log_button)
+        process_layout.addWidget(self.processing_log)
         layout.addWidget(process_box)
 
         # Whether the processing steps may be used and whether a task runs.
@@ -152,6 +170,14 @@ class StudyPanel(QWidget):
         self.progress.setValue(int(max(0.0, min(1.0, value)) * 100))
         if message:
             self.status_label.setText(message)
+
+    def reset_processing_log(self, enabled: bool = False) -> None:
+        self.processing_log.clear()
+        self.log_button.setChecked(False)
+        self.log_button.setVisible(enabled)
+
+    def append_processing_log(self, line: str) -> None:
+        self.processing_log.appendPlainText(line)
 
     def set_status(self, message: str) -> None:
         self.status_label.setText(message)

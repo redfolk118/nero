@@ -38,12 +38,13 @@ class ViewerWidget(QWidget):
     landmark_picked = Signal(str)
     empty_clicked = Signal()
     camera_changed = Signal()
+    anatomy_picked = Signal(str, object)
 
     def __init__(self, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self.scene = Scene3D()
         self.slices = SliceController(self.scene.renderer)
-        self.setMinimumSize(480, 360)
+        self.setMinimumSize(280, 220)
         self.setSizePolicy(QSizePolicy.Expanding, QSizePolicy.Expanding)
         self.setMouseTracking(True)
         self.setFocusPolicy(Qt.StrongFocus)
@@ -58,7 +59,7 @@ class ViewerWidget(QWidget):
         self._render_timer = QTimer(self)
         self._render_timer.setSingleShot(True)
         self._render_timer.setInterval(0)
-        self._render_timer.timeout.connect(self._do_render)
+        self._render_timer.timeout.connect(self._render_if_visible)
 
         self._check_renderer()
 
@@ -83,10 +84,16 @@ class ViewerWidget(QWidget):
             return
         self._render_timer.start(0)
 
+    def _render_if_visible(self) -> None:
+        if self.isVisible():
+            self._do_render()
+
     def _do_render(self) -> None:
         if self._render_error is not None:
             return
         ratio = float(self.devicePixelRatioF() or 1.0)
+        if self._drag_state and self._drag_state["moved"]:
+            ratio = min(ratio, 1.0)
         width = max(int(self.width() * ratio), 16)
         height = max(int(self.height() * ratio), 16)
         try:
@@ -130,6 +137,10 @@ class ViewerWidget(QWidget):
         visible: bool = True,
     ) -> None:
         self.scene.add_surface(key, surface, color=color, opacity=opacity, visible=visible)
+        self.render()
+
+    def remove_surface(self, key: str) -> None:
+        self.scene.remove_surface(key)
         self.render()
 
     def set_surface_visibility(self, key: str, visible: bool) -> None:
@@ -214,8 +225,8 @@ class ViewerWidget(QWidget):
             scale_y = height / float(self.height())
         else:  # pragma: no cover - the widget always has a size when shown
             scale_x = scale_y = ratio
-        render_x = int(round(x * scale_x))
-        render_y = int(round(height - y * scale_y))
+        render_x = max(0, min(width - 1, int(x * scale_x)))
+        render_y = max(0, min(height - 1, height - 1 - int(y * scale_y)))
         return render_x, render_y
 
     def mousePressEvent(self, event) -> None:  # noqa: N802 - Qt naming
@@ -296,9 +307,16 @@ class ViewerWidget(QWidget):
             render_x, render_y = self._render_coordinates(
                 int(position.x()), int(position.y())
             )
-            if self.scene.pick(render_x, render_y) is None:
+            picked = self.scene.pick(render_x, render_y)
+            if picked is None:
                 self.empty_clicked.emit()
+            elif picked[0] in {"structure", "section"}:
+                key = picked[1]
+                point = self.scene.pick_anatomy(render_x, render_y, key)
+                if point is not None:
+                    self.anatomy_picked.emit(key, point)
         self._drag_state = None
+        self.render()
 
     def wheelEvent(self, event) -> None:  # noqa: N802 - Qt naming
         steps = event.angleDelta().y() / 120.0
@@ -321,11 +339,16 @@ class ViewerWidget(QWidget):
                 return name
         return None
 
+    def showEvent(self, event) -> None:  # noqa: N802
+        super().showEvent(event)
+        self.render()
+
     def resizeEvent(self, event) -> None:  # noqa: N802 - Qt naming
         super().resizeEvent(event)
         self.render()
 
     def closeEvent(self, event) -> None:  # pragma: no cover - GUI lifecycle
         self._render_timer.stop()
+        self._image = None
         self.scene.finalize()
         super().closeEvent(event)
